@@ -1,5 +1,5 @@
-const appVersion = '1.12.2';
-const appBuildNumber = 42;
+const appVersion = '1.12.3';
+const appBuildNumber = 43;
 
 /// Shown under the icon in Settings.
 const appAuthor = 'longpeng1413';
