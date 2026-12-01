@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'chat/chat_message.dart';
 import 'chat/chat_page.dart';
+import 'chat/chat_read_store.dart';
 import 'chat/chat_quote.dart';
 import 'chat/clipboard_files.dart';
 import 'chat/offline_outbox.dart';
@@ -171,6 +172,8 @@ class _DeviceListPageState extends State<DeviceListPage>
   bool _androidInForeground = true;
   Future<void> _lifecycleTransition = Future.value();
   final ChatHistoryStore _chatStore = ChatHistoryStore();
+  final ChatReadStore _chatReadStore = ChatReadStore();
+  final Map<String, DateTime> _chatLastRead = {};
   final Map<String, List<ChatMessage>> _chatHistory = {};
   final Map<String, ValueNotifier<List<ChatMessage>>> _chatNotifiers = {};
   final Map<String, ValueNotifier<TransferProgressUpdate?>>
@@ -487,6 +490,7 @@ class _DeviceListPageState extends State<DeviceListPage>
   }
 
   Future<void> _loadChatHistory() async {
+    _chatLastRead.addAll(await _chatReadStore.load());
     final stored = await _chatStore.load();
     for (final message in stored) {
       final conversation = _chatHistory.putIfAbsent(message.peerId, () => []);
@@ -534,6 +538,32 @@ class _DeviceListPageState extends State<DeviceListPage>
         List.unmodifiable(_chatHistory[peerId] ?? const []),
       ),
     );
+  }
+
+  /// Messages that arrived after the conversation was last opened. The chat
+  /// opens at the newest one anyway; the count only labels where they start.
+  int _unreadCountFor(String peerId) {
+    final lastRead = _chatLastRead[peerId];
+    if (lastRead == null) return 0;
+    final messages = _chatHistory[peerId];
+    if (messages == null) return 0;
+    var unread = 0;
+    for (final message in messages) {
+      if (!message.isOutgoing && message.sentAt.isAfter(lastRead)) unread++;
+    }
+    return unread;
+  }
+
+  Future<void> _markConversationRead(String peerId) async {
+    final messages = _chatHistory[peerId];
+    if (messages == null || messages.isEmpty) return;
+    var newest = messages.first.sentAt;
+    for (final message in messages) {
+      if (message.sentAt.isAfter(newest)) newest = message.sentAt;
+    }
+    // One millisecond past it: equal timestamps count as already seen.
+    _chatLastRead[peerId] = newest.add(const Duration(milliseconds: 1));
+    await _chatReadStore.save(_chatLastRead);
   }
 
   ValueNotifier<TransferProgressUpdate?> _incomingProgressFor(String peerId) {
@@ -2071,12 +2101,14 @@ class _DeviceListPageState extends State<DeviceListPage>
     if (sharedFiles.isNotEmpty) {
       setState(() => _pendingSharedFiles.clear());
     }
+    final unreadCount = _unreadCountFor(device.deviceId);
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => ChatPage(
           device: device,
           messages: _messagesFor(device.deviceId),
           incomingProgress: _incomingProgressFor(device.deviceId),
+          unreadCount: unreadCount,
           onSendText: (text) => _sendText(device, text),
           onSendFiles: (filePaths, onProgress, cancellation) => _sendFiles(
             device,
@@ -2101,6 +2133,9 @@ class _DeviceListPageState extends State<DeviceListPage>
         ),
       ),
     );
+    // Leaving the conversation marks everything shown as read; the next open
+    // starts a fresh "N 条新消息" bar.
+    await _markConversationRead(device.deviceId);
     final remaining = <String>[];
     for (final filePath in sharedFiles) {
       if (await File(filePath).exists()) remaining.add(filePath);

@@ -65,6 +65,7 @@ class ChatPage extends StatefulWidget {
     this.voiceRecorder,
     this.speech,
     this.initialFilePaths = const [],
+    this.unreadCount = 0,
     super.key,
   });
 
@@ -97,6 +98,11 @@ class ChatPage extends StatefulWidget {
   final VoiceRecorder? voiceRecorder;
   final SpeechEngine? speech;
   final List<String> initialFilePaths;
+
+  /// Incoming messages newer than the last visit. WeChat-style: the chat still
+  /// opens at the newest message, and a small "N 条新消息" bar marks where the
+  /// unseen ones start instead of leaving the view at an old position.
+  final int unreadCount;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -135,6 +141,18 @@ class _ChatPageState extends State<ChatPage> {
   Route<void>? _viewerRoute;
   bool _editorOpen = false;
 
+  /// Unread messages captured when the page opened, anchored to the first one
+  /// so messages that arrive later are not counted into the "N 条新消息" bar.
+  int _unreadCount = 0;
+  String? _unreadAnchorId;
+
+  /// Messages that arrived while the user was reading older history. Shown as
+  /// a WeChat-style "N 条新消息" pill; the list never jumps on its own.
+  int _newBelow = 0;
+
+  /// How many messages the newest end of the list already showed.
+  int _seenCount = 0;
+
   ClipboardFileSource get _clipboard =>
       widget.clipboard ?? PlatformClipboardFiles.instance;
 
@@ -164,7 +182,16 @@ class _ChatPageState extends State<ChatPage> {
       _incomingTransferId = initialIncoming.transferId;
       _incomingStartedAt = DateTime.now();
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    final initial = widget.messages.value;
+    _seenCount = initial.length;
+    final unread = widget.unreadCount < 0 ? 0 : widget.unreadCount;
+    _unreadCount = unread > initial.length ? initial.length : unread;
+    if (_unreadCount > 0) {
+      _unreadAnchorId = initial[initial.length - _unreadCount].id;
+    }
+    // The list is reversed, so the newest message is already the initial
+    // position; the jump covers a layout that finished one frame later.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToNewest());
     if (widget.initialFilePaths.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_sendFiles(widget.initialFilePaths));
@@ -191,9 +218,25 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   void _messagesChanged() {
-    final ids = {for (final message in widget.messages.value) message.id};
+    final messages = widget.messages.value;
+    final ids = {for (final message in messages) message.id};
     _messageKeys.removeWhere((id, _) => !ids.contains(id));
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    if (!mounted) return;
+    // WeChat: follow new messages only while the list already sits at the
+    // newest one, or when this device just sent it. Reading older history is
+    // never interrupted; a "N 条新消息" pill offers the jump instead.
+    final sentByMe =
+        messages.isNotEmpty &&
+        messages.last.isOutgoing &&
+        messages.length > _seenCount;
+    if (sentByMe || _isAtNewest()) {
+      _seenCount = messages.length;
+      setState(() => _newBelow = 0);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToNewest());
+    } else {
+      final pending = messages.length - _seenCount;
+      setState(() => _newBelow = pending < 0 ? 0 : pending);
+    }
   }
 
   // ---- 点击引用跳到原消息 ----
@@ -246,8 +289,13 @@ class _ChatPageState extends State<ChatPage> {
   /// Rows have different heights and far rows are not built yet, so jump to
   /// the estimated position first, then step a screen at a time until the
   /// row exists, and finally scroll it smoothly into view.
+  ///
+  /// The list is reversed: builder index 0 is the newest message at the
+  /// minimum offset, so a message's distance from the newest end is
+  /// [messages].length - 1 - index.
   Future<bool> _scrollToMessage(List<ChatMessage> messages, int index) async {
     final id = messages[index].id;
+    final builderIndex = messages.length - 1 - index;
     for (var attempt = 0; attempt < 60; attempt++) {
       final rowContext = _messageKeys[id]?.currentContext;
       if (rowContext != null && rowContext.mounted) {
@@ -265,20 +313,24 @@ class _ChatPageState extends State<ChatPage> {
       if (attempt == 0) {
         next = messages.length <= 1
             ? 0
-            : position.maxScrollExtent * index / (messages.length - 1);
+            : position.maxScrollExtent * builderIndex / (messages.length - 1);
       } else {
-        int? firstBuilt;
+        int? nearestBuilt;
         for (var i = 0; i < messages.length; i++) {
           if (_messageKeys[messages[i].id]?.currentContext != null) {
-            firstBuilt = i;
-            break;
+            final built = messages.length - 1 - i;
+            if (nearestBuilt == null ||
+                (built - builderIndex).abs() <
+                    (nearestBuilt - builderIndex).abs()) {
+              nearestBuilt = built;
+            }
           }
         }
-        if (firstBuilt == null) return false;
+        if (nearestBuilt == null) return false;
         final step = position.viewportDimension * 0.8;
-        next = index < firstBuilt
-            ? position.pixels - step
-            : position.pixels + step;
+        next = nearestBuilt < builderIndex
+            ? position.pixels + step
+            : position.pixels - step;
       }
       final clamped = next
           .clamp(position.minScrollExtent, position.maxScrollExtent)
@@ -316,13 +368,51 @@ class _ChatPageState extends State<ChatPage> {
     if (mounted) setState(() {});
   }
 
-  void _scrollToBottom() {
+  /// The list is reversed, so the newest message is at the minimum offset.
+  bool _isAtNewest() {
+    if (!_scrollController.hasClients) return true;
+    final position = _scrollController.position;
+    return position.pixels <= position.minScrollExtent + 32;
+  }
+
+  void _scrollToNewest({bool animate = true}) {
     if (!_scrollController.hasClients) return;
+    final target = _scrollController.position.minScrollExtent;
+    if (!animate) {
+      _scrollController.jumpTo(target);
+      return;
+    }
     _scrollController.animateTo(
-      _scrollController.position.maxScrollExtent,
+      target,
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeOut,
     );
+  }
+
+  /// Opening a conversation shows the newest message, as in WeChat. The lazy
+  /// list can still grow after the first frame (date bars, thumbnails), so
+  /// repeat until the offset really is the newest one.
+  Future<void> _jumpToNewest() async {
+    var previousExtent = -1.0;
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final position = _scrollController.position;
+      final extent = position.maxScrollExtent;
+      if (position.pixels > position.minScrollExtent) {
+        position.jumpTo(position.minScrollExtent);
+      }
+      if (attempt > 0 && extent == previousExtent) return;
+      previousExtent = extent;
+      await WidgetsBinding.instance.endOfFrame;
+    }
+  }
+
+  void _tapNewMessages() {
+    setState(() {
+      _newBelow = 0;
+      _seenCount = widget.messages.value.length;
+    });
+    _scrollToNewest();
   }
 
   Future<void> _sendText() async {
@@ -1339,118 +1429,170 @@ class _ChatPageState extends State<ChatPage> {
                     },
                   ),
                   Expanded(
-                    child: ValueListenableBuilder<List<ChatMessage>>(
-                      valueListenable: widget.messages,
-                      builder: (context, messages, _) {
-                        if (messages.isEmpty) {
-                          final theme = Theme.of(context);
-                          return Center(
-                            child: Padding(
-                              padding: const EdgeInsets.all(32),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 72,
-                                    height: 72,
-                                    decoration: BoxDecoration(
-                                      color: theme.colorScheme.primaryContainer
-                                          .withValues(alpha: 0.6),
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Icon(
-                                      Icons.forum_outlined,
-                                      size: 32,
-                                      color: theme.colorScheme.primary,
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: ValueListenableBuilder<List<ChatMessage>>(
+                            valueListenable: widget.messages,
+                            builder: (context, messages, _) {
+                              if (messages.isEmpty) {
+                                final theme = Theme.of(context);
+                                return Center(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(32),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 72,
+                                          height: 72,
+                                          decoration: BoxDecoration(
+                                            color: theme
+                                                .colorScheme
+                                                .primaryContainer
+                                                .withValues(alpha: 0.6),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(
+                                            Icons.forum_outlined,
+                                            size: 32,
+                                            color: theme.colorScheme.primary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 16),
+                                        Text(
+                                          '还没有消息',
+                                          style: theme.textTheme.titleSmall
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          Platform.isWindows
+                                              ? '可以发送文字、链接、图片、视频或文件\n也可以把文件直接拖到这里'
+                                              : '可以发送文字、链接、图片、视频或文件',
+                                          textAlign: TextAlign.center,
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(
+                                                color: theme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                height: 1.6,
+                                              ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                  const SizedBox(height: 16),
-                                  Text(
-                                    '还没有消息',
-                                    style: theme.textTheme.titleSmall?.copyWith(
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    Platform.isWindows
-                                        ? '可以发送文字、链接、图片、视频或文件\n也可以把文件直接拖到这里'
-                                        : '可以发送文字、链接、图片、视频或文件',
-                                    textAlign: TextAlign.center,
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: theme.colorScheme.onSurfaceVariant,
-                                      height: 1.6,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        }
-                        return ListView.builder(
-                          controller: _scrollController,
-                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
-                          itemCount: messages.length,
-                          itemBuilder: (context, index) {
-                            final message = messages[index];
-                            final quote = message.kind == ChatMessageKind.text
-                                ? parseQuotedText(message.text ?? '').quote
-                                : null;
-                            final bubble = _MessageBubble(
-                              message: message,
-                              highlighted: message.id == _highlightedId,
-                              transcribing: _transcribingIds.contains(
-                                message.id,
-                              ),
-                              onPlayVoice: () =>
-                                  unawaited(_toggleVoicePlayback(message)),
-                              onOpenPicture: () =>
-                                  unawaited(_openPicture(message)),
-                              onTapQuote: quote == null
-                                  ? null
-                                  : () => unawaited(
-                                      _jumpToQuoted(messages, index, quote),
-                                    ),
-                              actions: _actionsFor(message),
-                              textMenuActions: _actionsFor(
-                                message,
-                                inTextMenu: true,
-                              ),
-                              onDiscard:
-                                  message.deliveryState == null ||
-                                      widget.onDiscardUndelivered == null
-                                  ? null
-                                  : () => widget.onDiscardUndelivered!(
+                                );
+                              }
+                              // Reversed like WeChat: offset 0 is the newest message, so
+                              // opening the chat always shows the latest one and new
+                              // messages never move the reader's position.
+                              return ListView.builder(
+                                controller: _scrollController,
+                                reverse: true,
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  16,
+                                  16,
+                                  10,
+                                ),
+                                itemCount: messages.length,
+                                itemBuilder: (context, position) {
+                                  final index = messages.length - 1 - position;
+                                  final message = messages[index];
+                                  final quote =
+                                      message.kind == ChatMessageKind.text
+                                      ? parseQuotedText(message.text ?? '')
+                                            .quote
+                                      : null;
+                                  final bubble = _MessageBubble(
+                                    message: message,
+                                    highlighted: message.id == _highlightedId,
+                                    transcribing: _transcribingIds.contains(
                                       message.id,
                                     ),
-                            );
-                            // WeChat-style: one date bar above the first
-                            // message of each day.
-                            final newDay = startsNewDay(
-                              index == 0 ? null : messages[index - 1].sentAt,
-                              message.sentAt,
-                            );
-                            return KeyedSubtree(
-                              key: _messageKeys.putIfAbsent(
-                                message.id,
-                                () => GlobalKey(),
-                              ),
-                              child: newDay
-                                  ? Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        _DaySeparator(
-                                          label: chatDayLabel(message.sentAt),
-                                        ),
-                                        bubble,
-                                      ],
-                                    )
-                                  : bubble,
-                            );
-                          },
-                        );
-                      },
+                                    onPlayVoice: () => unawaited(
+                                      _toggleVoicePlayback(message),
+                                    ),
+                                    onOpenPicture: () =>
+                                        unawaited(_openPicture(message)),
+                                    onTapQuote: quote == null
+                                        ? null
+                                        : () => unawaited(
+                                            _jumpToQuoted(
+                                              messages,
+                                              index,
+                                              quote,
+                                            ),
+                                          ),
+                                    actions: _actionsFor(message),
+                                    textMenuActions: _actionsFor(
+                                      message,
+                                      inTextMenu: true,
+                                    ),
+                                    onDiscard:
+                                        message.deliveryState == null ||
+                                            widget.onDiscardUndelivered == null
+                                        ? null
+                                        : () => widget.onDiscardUndelivered!(
+                                            message.id,
+                                          ),
+                                  );
+                                  // WeChat-style: one date bar above the first
+                                  // message of each day.
+                                  final newDay = startsNewDay(
+                                    index == 0
+                                        ? null
+                                        : messages[index - 1].sentAt,
+                                    message.sentAt,
+                                  );
+                                  final row = newDay
+                                      ? Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            _DaySeparator(
+                                              label: chatDayLabel(
+                                                message.sentAt,
+                                              ),
+                                            ),
+                                            bubble,
+                                          ],
+                                        )
+                                      : bubble;
+                                  return KeyedSubtree(
+                                    key: _messageKeys.putIfAbsent(
+                                      message.id,
+                                      () => GlobalKey(),
+                                    ),
+                                    child: message.id == _unreadAnchorId
+                                        ? Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _UnreadBar(count: _unreadCount),
+                                              row,
+                                            ],
+                                          )
+                                        : row,
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ),
+                        if (_newBelow > 0)
+                          Positioned(
+                            right: 16,
+                            bottom: 12,
+                            child: _NewMessagesPill(
+                              count: _newBelow,
+                              onTap: _tapNewMessages,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                   const Divider(height: 1),
@@ -1843,7 +1985,7 @@ class _MessageBubble extends StatelessWidget {
         contentUri: message.contentUri,
         footer: time,
         alignEnd: outgoing,
-        fallback: decorated(_FileCard(message: message)),
+        fallback: _ClearedPicture(footer: time, alignEnd: outgoing),
       );
     } else {
       content = decorated(_FileCard(message: message));
@@ -1983,7 +2125,7 @@ Future<void> _openMessageFile(BuildContext context, ChatMessage message) async {
   final localExists = filePath != null && File(filePath).existsSync();
   if (!localExists && message.contentUri == null) {
     ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('文件已被移动或删除')));
+        .showSnackBar(const SnackBar(content: Text('文件已清理，无法打开')));
     return;
   }
   try {
@@ -2045,11 +2187,12 @@ class _FileCard extends StatelessWidget {
                     // sending on purpose; say so instead of "deleted".
                     : filePath == null && message.displayLocation != null
                     ? message.displayLocation!
-                    : '文件已被移动或删除',
+                    // Received files live in the downloads folder, which the
+                    // user empties regularly. Say it quietly: a red alert here
+                    // looked like the app kept sending new messages.
+                    : '已清理',
                 style: theme.textTheme.labelSmall?.copyWith(
-                  color: canOpen
-                      ? theme.colorScheme.onSurfaceVariant
-                      : theme.colorScheme.error,
+                  color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
             ],
@@ -2101,6 +2244,131 @@ IconData _fileIconFor(String name) {
       return Icons.table_chart_outlined;
     default:
       return Icons.insert_drive_file_outlined;
+  }
+}
+
+/// A picture whose file is gone: the received files live in the downloads
+/// folder, which the user empties regularly. WeChat keeps a quiet grey
+/// placeholder in the history; a red "file deleted" alert here looked like a
+/// new message the app kept sending.
+class _ClearedPicture extends StatelessWidget {
+  const _ClearedPicture({this.footer, this.alignEnd = false});
+
+  final Widget? footer;
+  final bool alignEnd;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final box = Container(
+      width: 132,
+      height: 96,
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.image_outlined, size: 20, color: colors.onSurfaceVariant),
+          const SizedBox(height: 4),
+          Text(
+            '已清理',
+            key: const Key('cleared_picture'),
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+    final footer = this.footer;
+    if (footer == null) return box;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: alignEnd
+          ? CrossAxisAlignment.end
+          : CrossAxisAlignment.start,
+      children: [box, const SizedBox(height: 3), footer],
+    );
+  }
+}
+
+/// Where the unseen messages start. The chat still opens at the newest
+/// message; this only labels the boundary, as WeChat does with 以下为新消息.
+class _UnreadBar extends StatelessWidget {
+  const _UnreadBar({required this.count});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 12),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.7),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(
+            '$count 条新消息',
+            key: const Key('unread_bar'),
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onPrimaryContainer,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// "N 条新消息" pill shown while the reader is up in the history. Tapping it
+/// goes back to the newest message; nothing jumps on its own.
+class _NewMessagesPill extends StatelessWidget {
+  const _NewMessagesPill({required this.count, required this.onTap});
+
+  final int count;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.primaryContainer,
+      elevation: 2,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        key: const Key('new_messages_pill'),
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '$count 条新消息',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: theme.colorScheme.onPrimaryContainer,
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(
+                Icons.arrow_downward_rounded,
+                size: 15,
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

@@ -298,7 +298,11 @@ void main() {
       if (directory.existsSync()) directory.deleteSync(recursive: true);
     });
 
-    Future<void> showChat(WidgetTester tester, List<ChatMessage> items) async {
+    Future<void> showChat(
+      WidgetTester tester,
+      List<ChatMessage> items, {
+      int unread = 0,
+    }) async {
       messages.value = items;
       await tester.pumpWidget(
         MaterialApp(
@@ -306,6 +310,7 @@ void main() {
             device: _device('phone', '手机'),
             messages: messages,
             incomingProgress: incoming,
+            unreadCount: unread,
             onSendText: (text) async => sentTexts.add(text),
             onSendFiles: (paths, _, _) async =>
                 sentFiles.add(paths?.toList() ?? const []),
@@ -442,7 +447,13 @@ void main() {
       expect(find.byKey(const Key('quoted_block')), findsOneWidget);
 
       // 复制 on a reply copies only the reply.
-      await rightClick(tester, find.byType(SelectableText).last);
+      await rightClick(
+        tester,
+        find.ancestor(
+          of: find.text('收到'),
+          matching: find.byType(SelectableText),
+        ),
+      );
       await tester.tap(find.text('复制'));
       await tester.pumpAndSettle();
       expect(clipboardText, '收到');
@@ -527,6 +538,118 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('跳转到原消息？'), findsNothing);
       expect(find.text('找不到原消息，可能已经被删除'), findsOneWidget);
+    });
+
+    testWidgets('a cleaned-up picture stays a quiet placeholder', (
+      tester,
+    ) async {
+      final gone = File(
+        p.join(directory.path, 'S61201-08290520_com.mengren.kanpan.png'),
+      );
+      await showChat(tester, [_file('pic-gone', gone.path, size: 4096)]);
+
+      // The downloads folder is emptied regularly: the history keeps a small
+      // grey placeholder instead of a red "deleted" alert that looked like a
+      // new message.
+      expect(find.byKey(const Key('cleared_picture')), findsOneWidget);
+      expect(find.text('已清理'), findsOneWidget);
+      expect(find.text('文件已被移动或删除'), findsNothing);
+      expect(
+        find.text('S61201-08290520_com.mengren.kanpan.png'),
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('bubble_pic-gone')));
+      await tester.pumpAndSettle();
+      expect(find.text('文件已清理，无法打开'), findsOneWidget);
+    });
+
+    testWidgets('a cleaned-up file says 已清理 instead of a red alert', (
+      tester,
+    ) async {
+      final gone = File(p.join(directory.path, '资料.zip'));
+      await showChat(tester, [_file('file-gone', gone.path)]);
+      expect(find.text('资料.zip'), findsOneWidget);
+      expect(find.text('文件已被移动或删除'), findsNothing);
+      final label = tester.widget<Text>(find.text('已清理'));
+      final colors = Theme.of(
+        tester.element(find.text('已清理')),
+      ).colorScheme;
+      expect(label.style?.color, isNot(colors.error));
+      expect(label.style?.color, colors.onSurfaceVariant);
+    });
+
+    testWidgets('opening a chat shows the newest message, not old history', (
+      tester,
+    ) async {
+      final history = [for (var i = 0; i < 40; i++) _text('m$i', '第$i条消息')];
+      await showChat(tester, history);
+      expect(find.text('第39条消息'), findsOneWidget);
+      expect(find.text('第38条消息'), findsOneWidget);
+      expect(find.text('第0条消息'), findsNothing);
+      expect(find.text('第20条消息'), findsNothing);
+    });
+
+    testWidgets('unread messages get a bar without moving the view', (
+      tester,
+    ) async {
+      final history = [for (var i = 0; i < 40; i++) _text('m$i', '第$i条消息')];
+      await showChat(tester, history, unread: 3);
+      expect(find.byKey(const Key('unread_bar')), findsOneWidget);
+      expect(find.text('3 条新消息'), findsOneWidget);
+      // Still at the newest message instead of stopping at the unread ones.
+      expect(find.text('第39条消息'), findsOneWidget);
+      expect(find.text('第0条消息'), findsNothing);
+      // The bar sits above the first unseen message.
+      expect(
+        tester.getTopLeft(find.text('3 条新消息')).dy,
+        lessThan(tester.getTopLeft(find.text('第37条消息')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('3 条新消息')).dy,
+        lessThan(tester.getTopLeft(find.text('第38条消息')).dy),
+      );
+    });
+
+    testWidgets('new messages wait behind a pill while reading history', (
+      tester,
+    ) async {
+      final history = [for (var i = 0; i < 40; i++) _text('m$i', '第$i条消息')];
+      await showChat(tester, history);
+      // The reversed message list is the only scrollable pointing up.
+      double offset() => tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(ListView),
+              matching: find.byWidgetPredicate(
+                (widget) =>
+                    widget is Scrollable &&
+                    widget.axisDirection == AxisDirection.up,
+              ),
+            ),
+          )
+          .position
+          .pixels;
+
+      expect(offset(), 0, reason: '打开就停在最新一条');
+      await tester.drag(find.byType(ListView), const Offset(0, 500));
+      await tester.pumpAndSettle();
+      final readingAt = offset();
+      expect(readingAt, greaterThan(0));
+      expect(find.text('第39条消息'), findsNothing);
+
+      messages.value = [...history, _text('m40', '第40条消息')];
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('new_messages_pill')), findsOneWidget);
+      expect(find.text('1 条新消息'), findsOneWidget);
+      expect(offset(), readingAt, reason: '不会把正在看的历史顶走');
+      expect(find.text('第40条消息'), findsNothing);
+
+      await tester.tap(find.byKey(const Key('new_messages_pill')));
+      await tester.pumpAndSettle();
+      expect(offset(), 0);
+      expect(find.text('第40条消息'), findsOneWidget);
+      expect(find.byKey(const Key('new_messages_pill')), findsNothing);
     });
 
     windowsTest('input menu offers 粘贴图片 and sends after confirming', (

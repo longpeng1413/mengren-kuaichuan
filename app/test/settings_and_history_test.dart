@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lan_transfer/src/chat/chat_message.dart';
+import 'package:lan_transfer/src/chat/chat_read_store.dart';
 import 'package:lan_transfer/src/pairing/pairing_endpoint.dart';
 import 'package:lan_transfer/src/remote/remote_access_settings.dart';
 import 'package:lan_transfer/src/settings/app_settings.dart';
@@ -11,6 +12,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test('chat read marks survive a restart and never invent unread', () async {
+    final store = ChatReadStore();
+    expect(await store.load(), isEmpty);
+
+    final seenAt = DateTime.utc(2026, 12, 1, 8, 44);
+    await store.save({'phone': seenAt});
+    final reloaded = await ChatReadStore().load();
+    expect(reloaded['phone']?.toUtc(), seenAt);
+
+    // A conversation that was never opened has no mark, so the chat shows no
+    // "N 条新消息" bar for the whole existing history.
+    expect(reloaded.containsKey('laptop'), isFalse);
+  });
 
   test('remote access requires encrypted WSS and strong secrets', () {
     const insecure = RemoteAccessSettings(
