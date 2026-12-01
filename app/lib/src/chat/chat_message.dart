@@ -121,7 +121,10 @@ class ChatMessage {
     'senderId': senderId,
     'senderName': senderName,
     'kind': kind.name,
-    'sentAt': sentAt.toIso8601String(),
+    // Always UTC. Writing the local wall clock made old messages jump into the
+    // future (and to the newest end of the chat) after the computer's timezone
+    // changed: 08:44 written in Beijing was later read as 08:44 in California.
+    'sentAt': sentAt.toUtc().toIso8601String(),
     'isOutgoing': isOutgoing,
     'text': text,
     'fileName': fileName,
@@ -135,6 +138,32 @@ class ChatMessage {
     if (transcript != null) 'transcript': transcript,
   };
 
+  /// Reads a stored timestamp. Records written before v1.12.2 kept the local
+  /// wall clock without a timezone; if the computer's timezone changed since,
+  /// such a value can land in the future and push old pictures to the newest
+  /// end of the chat. Reading it as UTC is the only interpretation that cannot
+  /// put a message after "now", so legacy future values are repaired that way.
+  static DateTime? _readSentAt(String raw) {
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null || parsed.isUtc) return parsed;
+    final now = DateTime.now();
+    if (!parsed.isAfter(now.add(const Duration(hours: 2)))) return parsed;
+    var repaired = DateTime.utc(
+      parsed.year,
+      parsed.month,
+      parsed.day,
+      parsed.hour,
+      parsed.minute,
+      parsed.second,
+      parsed.millisecond,
+      parsed.microsecond,
+    );
+    while (repaired.isAfter(now)) {
+      repaired = repaired.subtract(const Duration(days: 1));
+    }
+    return repaired;
+  }
+
   static ChatMessage? tryFromJson(Object? value) {
     if (value is! Map<String, dynamic>) return null;
     final id = value['id'];
@@ -143,7 +172,7 @@ class ChatMessage {
     final senderId = value['senderId'];
     final senderName = value['senderName'];
     final kindName = value['kind'];
-    final sentAt = DateTime.tryParse(value['sentAt']?.toString() ?? '');
+    final sentAt = _readSentAt(value['sentAt']?.toString() ?? '');
     final isOutgoing = value['isOutgoing'];
     final kind = ChatMessageKind.values.where(
       (candidate) => candidate.name == kindName,

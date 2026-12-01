@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -160,6 +161,83 @@ void main() {
     expect(loaded.contentUri, message.contentUri);
     expect(loaded.displayLocation, message.displayLocation);
     expect(loaded.isCache, isFalse);
+  });
+
+
+  test('chat timestamps are saved as UTC so a timezone change keeps them', () {
+    // 08:44 local on this computer, exactly what used to be written as "08:44"
+    // without a zone and later read as 08:44 in another country.
+    final local = DateTime(2026, 12, 1, 8, 44, 30, 643);
+    final message = ChatMessage(
+      id: 'm-time',
+      peerId: 'phone-1',
+      peerName: '测试手机',
+      senderId: 'phone-1',
+      senderName: '测试手机',
+      kind: ChatMessageKind.file,
+      sentAt: local,
+      isOutgoing: false,
+      fileName: 'S61201-08290520.png',
+      filePath: r'C:\Users\me\Downloads\S61201-08290520.png',
+      fileSize: 285019,
+    );
+
+    final json = message.toJson();
+    expect(json['sentAt'], endsWith('Z'));
+
+    final restored = ChatMessage.tryFromJson(jsonDecode(jsonEncode(json)));
+    expect(restored, isNotNull);
+    expect(restored!.sentAt.isUtc, isTrue);
+    expect(restored.sentAt.isAtSameMomentAs(local), isTrue);
+  });
+
+  test('legacy wall-clock values that landed in the future no longer do', () {
+    // Written before v1.12.2: local wall clock, no zone. Re-reading it on a
+    // computer that changed timezone used to put old pictures at the newest
+    // end of the chat.
+    final future = DateTime.now().add(const Duration(hours: 12));
+    final raw = <String, Object?>{
+      'id': 'legacy-future',
+      'peerId': 'phone-1',
+      'peerName': '测试手机',
+      'senderId': 'phone-1',
+      'senderName': '测试手机',
+      'kind': 'file',
+      'sentAt': future.toIso8601String(),
+      'isOutgoing': false,
+      'fileName': 'S61201-08290520.png',
+      'filePath': '',
+      'fileSize': 1,
+    };
+
+    final message = ChatMessage.tryFromJson(raw);
+    expect(message, isNotNull);
+    expect(message!.sentAt.isBefore(DateTime.now()), isTrue);
+    // It keeps the wall-clock time and moves back a whole day at most.
+    expect(
+      DateTime.now().difference(message.sentAt).inHours,
+      lessThan(48),
+    );
+  });
+
+  test('legacy wall-clock values in the past keep their local time', () {
+    final past = DateTime(2026, 11, 5, 10, 54, 31);
+    final raw = <String, Object?>{
+      'id': 'legacy-past',
+      'peerId': 'phone-1',
+      'peerName': '测试手机',
+      'senderId': 'phone-1',
+      'senderName': '测试手机',
+      'kind': 'file',
+      'sentAt': past.toIso8601String(),
+      'isOutgoing': false,
+      'fileName': 'old.png',
+      'filePath': '',
+      'fileSize': 1,
+    };
+
+    final message = ChatMessage.tryFromJson(raw);
+    expect(message!.sentAt.isAtSameMomentAs(past), isTrue);
   });
 
   test('persists removed device IDs', () async {
