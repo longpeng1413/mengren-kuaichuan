@@ -20,6 +20,8 @@ import 'diagnostics/diagnostic_log_service.dart';
 import 'discovery/discovered_device.dart';
 import 'discovery/device_merge.dart';
 import 'discovery/discovery_service.dart';
+import 'discovery/peer_address_store.dart';
+import 'network/local_network_service.dart';
 import 'pairing/pairing_endpoint.dart';
 import 'pairing/pairing_page.dart';
 import 'pairing/pairing_relay.dart';
@@ -174,6 +176,9 @@ class _DeviceListPageState extends State<DeviceListPage>
   final ChatHistoryStore _chatStore = ChatHistoryStore();
   final ChatReadStore _chatReadStore = ChatReadStore();
   final Map<String, DateTime> _chatLastRead = {};
+  final KnownPeerAddressStore _peerAddressStore = KnownPeerAddressStore();
+  final Map<String, PeerAddress> _peerAddresses = {};
+  DateTime? _peerAddressSavedAt;
   final Map<String, List<ChatMessage>> _chatHistory = {};
   final Map<String, ValueNotifier<List<ChatMessage>>> _chatNotifiers = {};
   final Map<String, ValueNotifier<TransferProgressUpdate?>>
@@ -322,6 +327,7 @@ class _DeviceListPageState extends State<DeviceListPage>
     _receivedFileService.setSharedFilesListener(_receiveSharedFiles);
     unawaited(_receivedFileService.takeSharedFiles().then(_receiveSharedFiles));
     unawaited(_loadChatHistory());
+    unawaited(_loadPeerAddresses());
     unawaited(_loadRemovedDevices());
     unawaited(_startTransferServer());
     unawaited(_applyBackgroundReceive());
@@ -645,6 +651,78 @@ class _DeviceListPageState extends State<DeviceListPage>
     );
   }
 
+  Future<void> _loadPeerAddresses() async {
+    _peerAddresses.addAll(await _peerAddressStore.load());
+  }
+
+  /// Keeps the last LAN address of every peer so a send does not depend on the
+  /// next discovery broadcast, and so both sides can keep refreshing each other
+  /// with unicast announcements instead of lossy broadcasts.
+  void _rememberPeerAddresses() {
+    var changed = false;
+    for (final device in _onlineDevices) {
+      if (device.connectionMode != DeviceConnectionMode.direct) continue;
+      if (device.transferPort < 1 || device.transferPort > 65535) continue;
+      final address = device.address.address;
+      if (!isUsableLanIpv4(address)) continue;
+      final previous = _peerAddresses[device.deviceId];
+      _peerAddresses[device.deviceId] = PeerAddress(
+        address: address,
+        port: device.transferPort,
+        lastSeen: DateTime.now(),
+      );
+      if (previous == null ||
+          previous.address != address ||
+          previous.port != device.transferPort) {
+        changed = true;
+      }
+    }
+    _discovery.updateKnownPeerAddresses(
+      _peerAddresses.values
+          .where(
+            (peer) =>
+                DateTime.now().difference(peer.lastSeen) <
+                const Duration(minutes: 15),
+          )
+          .map((peer) => peer.address),
+    );
+    if (!changed) return;
+    final now = DateTime.now();
+    if (_peerAddressSavedAt != null &&
+        now.difference(_peerAddressSavedAt!) < const Duration(seconds: 30)) {
+      return;
+    }
+    _peerAddressSavedAt = now;
+    unawaited(_peerAddressStore.save(_peerAddresses));
+  }
+
+  /// The device to try for a send: freshly discovered, or the address the peer
+  /// used a moment ago.
+  DiscoveredDevice? _reachableDeviceFor(DiscoveredDevice requested) =>
+      fallbackDeviceForSend(
+        requested: requested,
+        online: _onlineDeviceFor(requested.deviceId),
+        remembered: _peerAddresses[requested.deviceId],
+      );
+
+  DiscoveredDevice? _rememberedDeviceFor(String peerId) {
+    final remembered = _peerAddresses[peerId];
+    if (remembered == null) return null;
+    final messages = _chatHistory[peerId];
+    if (messages == null || messages.isEmpty) return null;
+    final last = messages.last;
+    return fallbackDeviceForSend(
+      requested: DiscoveredDevice.offline(
+        deviceId: peerId,
+        displayName: last.peerName,
+        platform: _knownPlatforms[peerId] ?? 'unknown',
+        lastSeen: last.sentAt,
+      ),
+      online: null,
+      remembered: remembered,
+    );
+  }
+
   void _mergeDevices() {
     _onlineDevices = mergeDiscoveredDevices(
       localDevices: _localDevices,
@@ -652,6 +730,7 @@ class _DeviceListPageState extends State<DeviceListPage>
       remoteDevices: _remoteDevices,
     ).where((device) => !_removedDeviceIds.contains(device.deviceId)).toList();
     _rememberPlatforms(_onlineDevices);
+    _rememberPeerAddresses();
     _devices = withOfflineKnownDevices(
       online: _onlineDevices,
       history: _chatHistory,
@@ -702,7 +781,10 @@ class _DeviceListPageState extends State<DeviceListPage>
         );
       }
       if (!entry.value.any((message) => message.isQueued)) continue;
-      if (_onlineDeviceFor(entry.key) == null) continue;
+      if (_onlineDeviceFor(entry.key) == null &&
+          _rememberedDeviceFor(entry.key) == null) {
+        continue;
+      }
       unawaited(_flushOutbox(entry.key));
     }
   }
@@ -711,7 +793,7 @@ class _DeviceListPageState extends State<DeviceListPage>
     if (!_flushingPeers.add(peerId)) return;
     try {
       while (mounted) {
-        final device = _onlineDeviceFor(peerId);
+        final device = _onlineDeviceFor(peerId) ?? _rememberedDeviceFor(peerId);
         if (device == null) return;
         final queued =
             (_chatHistory[peerId] ?? const <ChatMessage>[])
@@ -1621,7 +1703,10 @@ class _DeviceListPageState extends State<DeviceListPage>
     }
     if (selectedFiles.isEmpty) return;
     await _trustDevice(requested.deviceId, reason: 'sent_file');
-    final device = _onlineDeviceFor(requested.deviceId);
+    // Discovery can drop a peer for a few seconds (broadcasts are lossy on
+    // Wi-Fi). Try the address it used a moment ago before queueing: otherwise
+    // a picture that is milliseconds away waits for the next announcement.
+    final device = _reachableDeviceFor(requested);
     if (device == null) {
       await _queueFiles(requested, selectedFiles);
       return;
@@ -1664,7 +1749,11 @@ class _DeviceListPageState extends State<DeviceListPage>
       final fileSize = await file.length();
       onProgress(selectedFile.name, 0, fileSize);
       late final TransferResult result;
-      final directDevice = _directDeviceFor(device.deviceId);
+      final directDevice =
+          _directDeviceFor(device.deviceId) ??
+          (device.connectionMode == DeviceConnectionMode.direct
+              ? device
+              : null);
       final usePaired = _pairingRelay.hasSession(device.deviceId);
       final preferDirect = directDevice != null;
       var sentBytes = 0;
@@ -1758,7 +1847,7 @@ class _DeviceListPageState extends State<DeviceListPage>
   /// is seen again (see [_flushOutbox]).
   Future<void> _sendText(DiscoveredDevice requested, String text) async {
     await _trustDevice(requested.deviceId, reason: 'sent_text');
-    final device = _onlineDeviceFor(requested.deviceId);
+    final device = _reachableDeviceFor(requested);
     if (device == null) {
       await _queueOutgoing(requested, text: text.trim());
       return;
@@ -1799,7 +1888,9 @@ class _DeviceListPageState extends State<DeviceListPage>
       return;
     }
     late String messageId;
-    final directDevice = _directDeviceFor(device.deviceId);
+    final directDevice =
+        _directDeviceFor(device.deviceId) ??
+        (device.connectionMode == DeviceConnectionMode.direct ? device : null);
     if (directDevice != null) {
       try {
         messageId = await _transferClient.sendText(

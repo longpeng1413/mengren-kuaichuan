@@ -43,6 +43,12 @@ class DiscoveryService {
 
   final Map<String, DiscoveredDevice> _devices = {};
   final Map<String, DateTime> _lastDirectReplyAt = {};
+
+  /// Addresses of peers seen recently. Broadcast delivery on Wi-Fi is lossy
+  /// (a peer can vanish from the list for minutes), so the periodic
+  /// announcement is also sent to these addresses directly; a phone answers
+  /// with its own unicast announcement, which keeps both lists fresh.
+  final Set<String> _knownPeerAddresses = {};
   final StreamController<List<DiscoveredDevice>> _devicesController =
       StreamController<List<DiscoveredDevice>>.broadcast();
 
@@ -90,6 +96,12 @@ class DiscoveryService {
   void updateIdentity(DeviceIdentity identity) {
     _identity = identity;
     if (_isActive) unawaited(announce());
+  }
+
+  void updateKnownPeerAddresses(Iterable<String> addresses) {
+    _knownPeerAddresses
+      ..clear()
+      ..addAll(addresses.where(isUsableLanIpv4));
   }
 
   Future<void> _bindSocket() {
@@ -285,7 +297,10 @@ class DiscoveryService {
         }
       }
       final directTargets = discoveryUnicastTargets(
-        peerAddresses: _devices.values.map((device) => device.address.address),
+        peerAddresses: [
+          ..._devices.values.map((device) => device.address.address),
+          ..._knownPeerAddresses,
+        ],
         localAddresses: addresses.map((address) => address.address),
       );
       for (final target in directTargets) {
