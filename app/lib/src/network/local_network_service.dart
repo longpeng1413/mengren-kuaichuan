@@ -39,7 +39,10 @@ class LocalNetworkService {
         final native = await _platformChannel.invokeListMethod<dynamic>(
           'networkInterfaces',
         );
-        final parsed = _parseNativeAddresses(native);
+        final parsed = _parseNativeAddresses(
+          native,
+          isWindows: Platform.isWindows,
+        );
         if (parsed.isNotEmpty) return parsed;
       } on PlatformException {
         // Fall through to Dart enumeration. QR/manual pairing must remain
@@ -58,7 +61,12 @@ class LocalNetworkService {
       includeLoopback: false,
     );
     for (final interface in interfaces) {
-      if (!isLikelyLanInterface(interface.name)) continue;
+      if (!isLikelyLanInterface(
+        interface.name,
+        isWindows: Platform.isWindows,
+      )) {
+        continue;
+      }
       for (final address in interface.addresses) {
         if (!isUsableLanIpv4(address.address)) continue;
         result.add(
@@ -70,11 +78,17 @@ class LocalNetworkService {
         );
       }
     }
-    return sortAndDeduplicateNetworkAddresses(result);
+    return sortAndDeduplicateNetworkAddresses(
+      result,
+      isWindows: Platform.isWindows,
+    );
   }
 }
 
-List<LocalNetworkAddress> _parseNativeAddresses(List<dynamic>? values) {
+List<LocalNetworkAddress> _parseNativeAddresses(
+  List<dynamic>? values, {
+  required bool isWindows,
+}) {
   final result = <LocalNetworkAddress>[];
   for (final value in values ?? const <dynamic>[]) {
     if (value is! Map) continue;
@@ -87,7 +101,7 @@ List<LocalNetworkAddress> _parseNativeAddresses(List<dynamic>? values) {
         prefixLength is! int ||
         prefixLength < 0 ||
         prefixLength > 32 ||
-        !isLikelyLanInterface(interfaceName) ||
+        !isLikelyLanInterface(interfaceName, isWindows: isWindows) ||
         !isUsableLanIpv4(address)) {
       continue;
     }
@@ -102,21 +116,30 @@ List<LocalNetworkAddress> _parseNativeAddresses(List<dynamic>? values) {
       ),
     );
   }
-  return sortAndDeduplicateNetworkAddresses(result);
+  return sortAndDeduplicateNetworkAddresses(result, isWindows: isWindows);
 }
 
 List<LocalNetworkAddress> sortAndDeduplicateNetworkAddresses(
-  Iterable<LocalNetworkAddress> addresses,
-) {
+  Iterable<LocalNetworkAddress> addresses, {
+  bool isWindows = false,
+}) {
   final byAddress = <String, LocalNetworkAddress>{};
   for (final address in addresses) {
     byAddress.putIfAbsent(address.address, () => address);
   }
   final result = byAddress.values.toList();
   result.sort((left, right) {
-    final priority = _interfacePriority(left.interfaceName)
-        .compareTo(_interfacePriority(right.interfaceName));
+    final priority = isWindows
+        ? _windowsInterfacePriority(left)
+              .compareTo(_windowsInterfacePriority(right))
+        : _interfacePriority(left.interfaceName)
+              .compareTo(_interfacePriority(right.interfaceName));
     if (priority != 0) return priority;
+    if (isWindows) {
+      final range = _windowsAddressPriority(left.address)
+          .compareTo(_windowsAddressPriority(right.address));
+      if (range != 0) return range;
+    }
     return compareIpv4Addresses(left.address, right.address);
   });
   return List.unmodifiable(result);
@@ -158,7 +181,7 @@ bool isUsableLanIpv4(String value) {
       (first == 169 && second == 254);
 }
 
-bool isLikelyLanInterface(String name) {
+bool isLikelyLanInterface(String name, {bool isWindows = false}) {
   final normalized = name.toLowerCase();
   const rejectedFragments = <String>[
     'rmnet',
@@ -176,6 +199,24 @@ bool isLikelyLanInterface(String name) {
     'dummy',
     'loopback',
   ];
+  if (isWindows) {
+    const virtualFragments = [
+      'default switch',
+      'wsl',
+      'docker',
+      'sstap',
+      'tap-windows',
+      'wintun',
+      'clash',
+      'vmware network adapter',
+      'virtualbox host-only',
+      'zerotier',
+      'hamachi',
+    ];
+    if (normalized == 'meta' || virtualFragments.any(normalized.contains)) {
+      return false;
+    }
+  }
   return !rejectedFragments.any(normalized.contains) &&
       normalized != 'lo' &&
       !normalized.startsWith('tun') &&
@@ -227,6 +268,28 @@ int _interfacePriority(String name) {
   if (normalized.contains('ethernet') || normalized.startsWith('eth')) {
     return 2;
   }
+  return 3;
+}
+
+int _windowsInterfacePriority(LocalNetworkAddress value) {
+  if (value.address.startsWith('169.254.')) return 3;
+  final name = value.interfaceName.toLowerCase();
+  // A Hyper-V external switch can carry the real LAN. Keep it in the picker
+  // but prefer a physical adapter when both are available.
+  if (name.startsWith('vethernet')) return 2;
+  if (isLikelyHotspotInterface(name) ||
+      name.contains('以太网') ||
+      name.contains('ethernet') ||
+      name.startsWith('eth')) {
+    return 0;
+  }
+  return 1;
+}
+
+int _windowsAddressPriority(String address) {
+  if (address.startsWith('192.168.')) return 0;
+  if (address.startsWith('10.')) return 1;
+  if (address.startsWith('172.')) return 2;
   return 3;
 }
 

@@ -142,8 +142,10 @@ void main() {
       ),
     );
 
-    await tester.tap(find.byIcon(Icons.attach_file));
-    await tester.pump();
+    await tester.tap(find.byTooltip('添加'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发送附件'));
+    await tester.pumpAndSettle();
 
     expect(find.textContaining('enable_lan_access.cmd'), findsOneWidget);
   });

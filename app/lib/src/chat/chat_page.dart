@@ -46,6 +46,9 @@ typedef ForwardChatMessage = Future<String?> Function(
   DiscoveredDevice target,
 );
 
+const double _composerButtonSize = 40;
+const double _mobileComposerTapSize = 48;
+
 class ChatPage extends StatefulWidget {
   const ChatPage({
     required this.device,
@@ -109,10 +112,15 @@ class ChatPage extends StatefulWidget {
 }
 
 class _ChatPageState extends State<ChatPage> {
+  static const _filesChannel = MethodChannel(
+    'com.personal.lantransfer.lan_transfer/files',
+  );
   final TextEditingController _textController = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
   final ScrollController _scrollController = ScrollController();
-  bool _busy = false;
+  bool _sending = false;
+  bool _capturing = false;
+  bool get _busy => _sending || _capturing;
   String? _sendingFileName;
   int _sentBytes = 0;
   int _totalBytes = 0;
@@ -416,23 +424,25 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _sendText() async {
-    final text = _textController.text.trim();
+    final draft = _textController.text;
+    final text = draft.trim();
     if (_busy || text.isEmpty) return;
     final quoting = _quoting;
-    setState(() => _busy = true);
+    setState(() => _sending = true);
     try {
       await widget.onSendText(
         quoting == null ? text : composeQuotedText(quoteFor(quoting), text),
       );
-      _textController.clear();
-      if (mounted && identical(_quoting, quoting)) {
+      if (!mounted) return;
+      if (_textController.text == draft) _textController.clear();
+      if (identical(_quoting, quoting)) {
         setState(() => _quoting = null);
       }
     } catch (error) {
       _showError(error);
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() => _sending = false);
         // Keep typing after Enter without clicking back into the box.
         _inputFocus.requestFocus();
       }
@@ -440,10 +450,10 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _sendFiles([Iterable<String>? filePaths]) async {
-    if (_busy) return;
+    if (!mounted || _busy) return;
     final cancellation = TransferCancellationToken();
     setState(() {
-      _busy = true;
+      _sending = true;
       _activeCancellation = cancellation;
       _cancelling = false;
       _sendingFileName = null;
@@ -483,7 +493,7 @@ class _ChatPageState extends State<ChatPage> {
     } finally {
       if (mounted) {
         setState(() {
-          _busy = false;
+          _sending = false;
           _activeCancellation = null;
           _cancelling = false;
           _sendingFileName = null;
@@ -494,6 +504,62 @@ class _ChatPageState extends State<ChatPage> {
         });
       }
     }
+  }
+
+  Future<void> _captureAndSend() async {
+    if (!mounted ||
+        _busy ||
+        _recordingStart != null ||
+        _recordingMode != null ||
+        _dictating) {
+      return;
+    }
+    final peerId = widget.device.deviceId;
+    _inputFocus.unfocus();
+    setState(() => _capturing = true);
+    String? capturedPath;
+    try {
+      final video = await showModalBottomSheet<bool>(
+        context: context,
+        useSafeArea: true,
+        builder: (context) => SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(title: Text('拍摄后发送给 ${widget.device.displayName}')),
+              ListTile(
+                leading: const Icon(Icons.photo_camera_outlined),
+                title: const Text('拍照'),
+                onTap: () => Navigator.pop(context, false),
+              ),
+              ListTile(
+                leading: const Icon(Icons.videocam_outlined),
+                title: const Text('录像'),
+                onTap: () => Navigator.pop(context, true),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (video == null || !mounted || widget.device.deviceId != peerId) return;
+      capturedPath = await _filesChannel.invokeMethod<String>(
+        'captureChatMedia',
+        {'video': video},
+      );
+    } catch (error) {
+      _showNotice('拍摄失败：${_describe(error)}');
+    } finally {
+      if (mounted) setState(() => _capturing = false);
+    }
+    if (capturedPath == null) return;
+    if (!mounted ||
+        widget.device.deviceId != peerId ||
+        ModalRoute.of(context)?.isActive == false) {
+      await _deleteQuietly(File(capturedPath));
+      return;
+    }
+    await _sendFiles([capturedPath]);
   }
 
   void _cancelTransfer() {
@@ -1322,8 +1388,84 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Widget _buildSendButton({ButtonStyle? style}) {
+    return IconButton.filled(
+      tooltip: '发送',
+      style: style,
+      onPressed: _busy ? null : _sendText,
+      icon: _sending && _sendingFileName == null
+          ? const SizedBox.square(
+              dimension: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.send),
+    );
+  }
+
+  Widget _buildMobileComposerAction(ButtonStyle? buttonStyle) {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _textController,
+      builder: (context, value, _) {
+        if (value.text.trim().isNotEmpty) {
+          return _buildSendButton(style: buttonStyle);
+        }
+        final colors = Theme.of(context).colorScheme;
+        return MenuAnchor(
+          style: MenuStyle(
+            alignment: AlignmentDirectional.bottomEnd,
+            backgroundColor: WidgetStatePropertyAll(colors.surface),
+            elevation: const WidgetStatePropertyAll(0),
+            side: WidgetStatePropertyAll(
+              BorderSide(color: colors.outlineVariant),
+            ),
+            shape: const WidgetStatePropertyAll(
+              RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(16)),
+              ),
+            ),
+          ),
+          alignmentOffset: const Offset(0, 4),
+          menuChildren: [
+            MenuItemButton(
+              leadingIcon: const Icon(Icons.attach_file),
+              onPressed: () => _sendFiles(),
+              child: const Text('发送附件'),
+            ),
+            MenuItemButton(
+              leadingIcon: const Icon(Icons.photo_camera_outlined),
+              onPressed: _recordingMode != null || _dictating
+                  ? null
+                  : _captureAndSend,
+              child: const Text('拍摄'),
+            ),
+          ],
+          builder: (context, controller, _) {
+            return IconButton.filledTonal(
+              tooltip: '添加',
+              style: buttonStyle,
+              onPressed: _busy
+                  ? null
+                  : () => controller.isOpen
+                        ? controller.close()
+                        : controller.open(),
+              icon: const Icon(Icons.add),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final isAndroid = Theme.of(context).platform == TargetPlatform.android;
+    final mobileButtonStyle = isAndroid
+        ? IconButton.styleFrom(
+            fixedSize: const Size.square(_composerButtonSize),
+            visualDensity: VisualDensity.standard,
+            tapTargetSize: MaterialTapTargetSize.padded,
+          )
+        : null;
     final progress = _totalBytes <= 0
         ? 0.0
         : (_sentBytes / _totalBytes).clamp(0.0, 1.0);
@@ -1469,7 +1611,7 @@ class _ChatPageState extends State<ChatPage> {
                                         ),
                                         const SizedBox(height: 6),
                                         Text(
-                                          Platform.isWindows
+                                          !isAndroid && Platform.isWindows
                                               ? '可以发送文字、链接、图片、视频或文件\n也可以把文件直接拖到这里'
                                               : '可以发送文字、链接、图片、视频或文件',
                                           textAlign: TextAlign.center,
@@ -1613,14 +1755,18 @@ class _ChatPageState extends State<ChatPage> {
                   Padding(
                     padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
                     child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
+                      crossAxisAlignment: isAndroid
+                          ? CrossAxisAlignment.center
+                          : CrossAxisAlignment.end,
                       children: [
-                        IconButton.filledTonal(
-                          tooltip: '发送图片、视频或文件',
-                          onPressed: _busy ? null : () => _sendFiles(),
-                          icon: const Icon(Icons.attach_file),
-                        ),
-                        const SizedBox(width: 4),
+                        if (!isAndroid) ...[
+                          IconButton.filledTonal(
+                            tooltip: '发送图片、视频或文件',
+                            onPressed: _busy ? null : () => _sendFiles(),
+                            icon: const Icon(Icons.attach_file),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
                         _MicButton(
                           key: const Key('mic_button'),
                           enabled: !_busy && !_dictating,
@@ -1642,6 +1788,7 @@ class _ChatPageState extends State<ChatPage> {
                             _finishVoiceMessage(send: !_cancelArmed),
                           ),
                         ),
+                        if (isAndroid) const SizedBox(width: 6),
                         Expanded(
                           child: Shortcuts(
                             shortcuts: {
@@ -1710,10 +1857,16 @@ class _ChatPageState extends State<ChatPage> {
                                       )
                                     : null,
                                 decoration: InputDecoration(
-                                  hintText: Platform.isAndroid
-                                      ? '输入文字，长按可粘贴图片或文件'
+                                  hintText: isAndroid
+                                      ? '输入消息'
                                       : '输入文字，Enter 发送，Ctrl+V 可粘贴图片',
+                                  hintMaxLines: isAndroid ? 1 : null,
                                   isDense: true,
+                                  constraints: isAndroid
+                                      ? const BoxConstraints(
+                                          minHeight: _composerButtonSize,
+                                        )
+                                      : null,
                                   border: OutlineInputBorder(
                                     borderRadius: BorderRadius.circular(22),
                                     borderSide: BorderSide.none,
@@ -1731,9 +1884,9 @@ class _ChatPageState extends State<ChatPage> {
                                       width: 1.5,
                                     ),
                                   ),
-                                  contentPadding: const EdgeInsets.symmetric(
+                                  contentPadding: EdgeInsets.symmetric(
                                     horizontal: 16,
-                                    vertical: 11,
+                                    vertical: isAndroid ? 8 : 11,
                                   ),
                                 ),
                               ),
@@ -1741,18 +1894,10 @@ class _ChatPageState extends State<ChatPage> {
                           ),
                         ),
                         const SizedBox(width: 6),
-                        IconButton.filled(
-                          tooltip: '发送',
-                          onPressed: _busy ? null : _sendText,
-                          icon: _busy && _sendingFileName == null
-                              ? const SizedBox.square(
-                                  dimension: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.send),
-                        ),
+                        if (isAndroid)
+                          _buildMobileComposerAction(mobileButtonStyle)
+                        else
+                          _buildSendButton(),
                       ],
                     ),
                   ),
@@ -2428,30 +2573,39 @@ class _MicButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Tooltip(
       message: '按住发语音（上滑取消），点一下语音输入文字',
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: enabled ? onTap : null,
         onLongPressStart: enabled ? (_) => onHoldStart() : null,
         onLongPressMoveUpdate: enabled
             ? (details) => onHoldMove(details.localOffsetFromOrigin.dy)
             : null,
         onLongPressEnd: enabled ? (_) => onHoldEnd() : null,
-        child: Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            color: recording
-                ? colors.errorContainer
-                : colors.secondaryContainer.withValues(
-                    alpha: enabled ? 1 : 0.5,
-                  ),
-            shape: BoxShape.circle,
-          ),
-          child: Icon(
-            recording ? Icons.mic_rounded : Icons.mic_none_rounded,
-            color: recording ? colors.error : colors.onSecondaryContainer,
+        child: SizedBox.square(
+          dimension: theme.platform == TargetPlatform.android
+              ? _mobileComposerTapSize
+              : _composerButtonSize,
+          child: Center(
+            child: Container(
+              width: _composerButtonSize,
+              height: _composerButtonSize,
+              decoration: BoxDecoration(
+                color: recording
+                    ? colors.errorContainer
+                    : colors.secondaryContainer.withValues(
+                        alpha: enabled ? 1 : 0.5,
+                      ),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                recording ? Icons.mic_rounded : Icons.mic_none_rounded,
+                color: recording ? colors.error : colors.onSecondaryContainer,
+              ),
+            ),
           ),
         ),
       ),

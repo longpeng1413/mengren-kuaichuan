@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show PointerDeviceKind;
 
@@ -352,6 +353,191 @@ void main() {
       );
       await tester.pumpAndSettle();
     }
+
+    const captureChannel = MethodChannel(
+      'com.personal.lantransfer.lan_transfer/files',
+    );
+    final addButton = find.byWidgetPredicate(
+      (widget) => widget is IconButton && widget.tooltip == '添加',
+    );
+
+    Future<void> openCapture(WidgetTester tester) async {
+      await tester.tap(addButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('拍摄'));
+      await tester.pumpAndSettle();
+    }
+
+    void mockCapture(Future<Object?> Function(MethodCall) handler) {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(captureChannel, handler);
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(captureChannel, null),
+      );
+    }
+
+    for (final (choice, video, extension) in [
+      ('拍照', false, 'jpg'),
+      ('录像', true, 'mp4'),
+    ]) {
+      testWidgets('$choice sends the confirmed file once to this chat', (
+        tester,
+      ) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(360, 760);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final capture = Completer<String>();
+        final captured = p.join(directory.path, 'camera.$extension');
+        var requests = 0;
+        mockCapture((call) {
+          expect(call.method, 'captureChatMedia');
+          expect(call.arguments, {'video': video});
+          requests++;
+          return capture.future;
+        });
+        await showChat(tester, const []);
+        await openCapture(tester);
+        expect(find.text('拍摄后发送给 手机'), findsOneWidget);
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+
+        expect(requests, 1);
+        expect(sentFiles, isEmpty);
+        expect(tester.widget<IconButton>(addButton).onPressed, isNull);
+        capture.complete(captured);
+        await tester.pumpAndSettle();
+        expect(sentFiles, [
+          [captured],
+        ]);
+        expect(tester.widget<IconButton>(addButton).onPressed, isNotNull);
+      });
+    }
+
+    testWidgets('cancelled capture and camera permission denial send nothing', (
+      tester,
+    ) async {
+      var requests = 0;
+      mockCapture((_) async {
+        if (++requests == 1) return null;
+        throw PlatformException(
+          code: 'camera_denied',
+          message: '请在手机设置中允许猛人快传使用相机',
+        );
+      });
+      await showChat(tester, const []);
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await openCapture(tester);
+        await tester.tap(find.text('拍照'));
+        await tester.pumpAndSettle();
+        expect(sentFiles, isEmpty);
+        expect(tester.widget<IconButton>(addButton).onPressed, isNotNull);
+      }
+      expect(requests, 2);
+      expect(find.text('拍摄失败：请在手机设置中允许猛人快传使用相机'), findsOneWidget);
+    });
+
+    windowsTest('Windows chat retains its attachment and send buttons', (
+      tester,
+    ) async {
+      await showChat(tester, const []);
+      expect(addButton, findsNothing);
+      expect(find.byTooltip('发送图片、视频或文件'), findsOneWidget);
+      expect(find.byTooltip('发送'), findsOneWidget);
+    });
+
+    testWidgets('mobile plus opens attachments and becomes send with text', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(320, 680)
+        ..viewInsets = const FakeViewPadding(bottom: 260);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      await showChat(tester, const []);
+      final field = find.byType(TextField);
+      final send = find.byTooltip('发送');
+      await tester.enterText(field, '  ');
+      await tester.pumpAndSettle();
+      expect(send, findsNothing);
+
+      final actionCenter = tester.getCenter(addButton);
+      await tester.tap(addButton);
+      await tester.pumpAndSettle();
+      final attachments = find.text('发送附件');
+      expect(find.text('拍摄'), findsOneWidget);
+      expect(tester.getBottomLeft(attachments).dy, lessThan(actionCenter.dy));
+      await tester.tap(attachments);
+      await tester.pumpAndSettle();
+      expect(sentFiles, [<String>[]]);
+      expect(attachments, findsNothing);
+
+      await tester.enterText(field, '要发的文字');
+      await tester.pumpAndSettle();
+      expect(addButton, findsNothing);
+      expect(tester.getCenter(send).dx, closeTo(actionCenter.dx, 0.5));
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(sentTexts, ['要发的文字']);
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      expect(addButton, findsOneWidget);
+      expect(send, findsNothing);
+    });
+
+    testWidgets('mobile composer stays aligned as the input grows and shrinks', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(320, 680);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await showChat(tester, const []);
+
+      final field = find.byType(TextField);
+      void expectAligned() {
+        final inputCenter = tester.getCenter(field).dy;
+        final microphone = find.byIcon(Icons.mic_none_rounded);
+        final action = addButton.evaluate().isNotEmpty
+            ? find.byIcon(Icons.add)
+            : find.byIcon(Icons.send);
+        expect(tester.getCenter(microphone).dy, closeTo(inputCenter, 0.5));
+        expect(tester.getCenter(action).dy, closeTo(inputCenter, 0.5));
+      }
+
+      final singleLineHeight = tester.getSize(field).height;
+      expect(singleLineHeight, inInclusiveRange(40.0, 48.0));
+      expectAligned();
+
+      await tester.enterText(field, '这一段文字足够长，到了手机屏幕右边就会自然换到下一行');
+      await tester.pumpAndSettle();
+      expect(tester.getSize(field).height, greaterThan(singleLineHeight));
+      expectAligned();
+
+      await tester.enterText(field, '一\n二\n三');
+      await tester.pumpAndSettle();
+      final threeLineHeight = tester.getSize(field).height;
+      expect(threeLineHeight, greaterThan(singleLineHeight));
+      expectAligned();
+
+      await tester.enterText(field, '一\n二\n三\n四\n五');
+      await tester.pumpAndSettle();
+      final fiveLineHeight = tester.getSize(field).height;
+      expect(fiveLineHeight, greaterThan(threeLineHeight));
+      await tester.enterText(field, '一\n二\n三\n四\n五\n六\n七');
+      await tester.pumpAndSettle();
+      expect(tester.getSize(field).height, closeTo(fiveLineHeight, 0.5));
+      expectAligned();
+
+      await tester.enterText(field, '');
+      await tester.pumpAndSettle();
+      expect(tester.getSize(field).height, closeTo(singleLineHeight, 0.5));
+      expectAligned();
+    });
 
     testWidgets('file bubble is compact and long press offers every action',
         (tester) async {

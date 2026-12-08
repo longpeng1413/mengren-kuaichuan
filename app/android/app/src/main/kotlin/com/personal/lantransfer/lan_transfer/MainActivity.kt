@@ -95,6 +95,7 @@ class MainActivity : FlutterActivity() {
     private var fileChannel: MethodChannel? = null
     private var updateChannel: MethodChannel? = null
     private var backgroundChannel: MethodChannel? = null
+    private val chatCapture = ChatCapture(this)
     private val pendingSharedFiles = mutableListOf<String>()
     private val shareImportExecutor: ExecutorService = Executors.newSingleThreadExecutor { work ->
         Thread(work, "mengren-share-import")
@@ -125,6 +126,7 @@ class MainActivity : FlutterActivity() {
                         result = result,
                     )
                     "openUri" -> openUri(call.argument<String>("uri"), result)
+                    "captureChatMedia" -> chatCapture.start(call.argument<Boolean>("video") == true, result)
                     "takeSharedFiles" -> {
                         result.success(availableSharedFiles())
                     }
@@ -513,6 +515,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == ChatCapture.CAPTURE_REQUEST) {
+            chatCapture.onCaptureResult(resultCode == Activity.RESULT_OK)
+            return
+        }
         if (requestCode != DIRECTORY_REQUEST) return
         val result = pendingDirectoryResult
         pendingDirectoryResult = null
@@ -536,6 +542,17 @@ class MainActivity : FlutterActivity() {
         }
         val label = documentId.substringAfterLast(':').ifBlank { "已选择文件夹" }
         result?.success(mapOf("uri" to uri.toString(), "label" to label))
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == ChatCapture.PERMISSION_REQUEST) {
+            chatCapture.onPermissionResult(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        }
     }
 
     private fun exportFile(
@@ -843,6 +860,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         nativeLog("activity_on_destroy")
         activityDestroyed = true
+        chatCapture.cancel()
         // The engine goes away with the activity, so the service notification
         // would otherwise claim to receive while nothing is listening.
         if (isFinishing) BackgroundReceiveService.stop(this)
