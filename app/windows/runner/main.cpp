@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr wchar_t kWindowTitle[] = L"\u731B\u4EBA\u5FEB\u4F20 v1.12.5";
+constexpr wchar_t kWindowTitle[] = L"\u731B\u4EBA\u5FEB\u4F20 v1.12.6";
 constexpr wchar_t kWindowTitlePrefix[] = L"\u731B\u4EBA\u5FEB\u4F20 v";
 // Picture window (--image-viewer): "<app name> <picture viewer>". It must
 // not start with kWindowTitlePrefix, or the single-instance check would

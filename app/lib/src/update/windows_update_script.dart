@@ -17,6 +17,7 @@ param(
   [string]$ResultFile,
   [string]$StartedFile,
   [string]$Version,
+  [string]$ReuseManifest,
   [int]$ProcessId = 0,
   [int]$Retries = 10,
   [switch]$NoRestart
@@ -59,6 +60,20 @@ function Copy-WithRetry([string]$Source, [string]$Destination) {
   }
 }
 
+function Get-Sha256([string]$Path) {
+  $hasher = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+      return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '')
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $hasher.Dispose()
+  }
+}
+
 # Tells the app the script is really running; only then does the app exit.
 if ($StartedFile) {
   try { [System.IO.File]::WriteAllText($StartedFile, "$PID") } catch {}
@@ -73,6 +88,19 @@ try {
       }
     }
     Start-Sleep -Milliseconds 500
+  }
+
+  if ($ReuseManifest) {
+    $targetRoot = (Resolve-Path -LiteralPath $Target).ProviderPath.TrimEnd('\') + '\'
+    $retained = Get-Content -Raw -LiteralPath $ReuseManifest -Encoding UTF8 | ConvertFrom-Json
+    foreach ($entry in $retained.PSObject.Properties) {
+      $path = [IO.Path]::GetFullPath((Join-Path $targetRoot $entry.Name))
+      if (-not $path.StartsWith($targetRoot, [StringComparison]::OrdinalIgnoreCase) -or
+          -not (Test-Path -LiteralPath $path -PathType Leaf) -or
+          (Get-Sha256 $path) -ine $entry.Value) {
+        throw 'An installed file changed. The slim update was not applied.'
+      }
+    }
   }
 
   if (Test-Path -LiteralPath $Backup) {

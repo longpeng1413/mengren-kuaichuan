@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app_version.dart';
 import '../diagnostics/diagnostic_log_service.dart';
+import 'windows_delta.dart';
 import 'windows_update_script.dart';
 
 /// Official releases only come from this repository. Forks must change it
@@ -137,6 +138,7 @@ class AvailableUpdate {
     required this.pageUrl,
     required this.asset,
     this.checksumAsset,
+    this.windowsDelta,
   });
 
   final String version;
@@ -145,6 +147,7 @@ class AvailableUpdate {
   final Uri? pageUrl;
   final UpdateAsset asset;
   final UpdateAsset? checksumAsset;
+  final UpdateAsset? windowsDelta;
 }
 
 sealed class UpdateCheckResult {
@@ -237,6 +240,17 @@ UpdateCheckResult parseLatestRelease(
   final checksum = assets
       .where((asset) => asset.name == 'SHA256SUMS-v$version.txt')
       .firstOrNull;
+  final delta = platform == UpdatePlatform.windows
+      ? assets
+            .where(
+              (asset) =>
+                  asset.name ==
+                      'mengren-kuaichuan-windows-x64-v$version-from-v$current.mrcupdate' &&
+                  asset.size > 0 &&
+                  asset.size < installer.size,
+            )
+            .firstOrNull
+      : null;
   final name = release['name'];
   final body = release['body'];
   return UpdateFound(
@@ -249,6 +263,7 @@ UpdateCheckResult parseLatestRelease(
       pageUrl: pageUrl,
       asset: installer,
       checksumAsset: checksum,
+      windowsDelta: delta,
     ),
   );
 }
@@ -311,9 +326,8 @@ UpdateAsset? _pickInstaller(
 Map<String, String> parseSha256Sums(String text) {
   final result = <String, String>{};
   for (final line in const LineSplitter().convert(text)) {
-    final match = RegExp(
-      r'^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$',
-    ).firstMatch(line);
+    final match = RegExp(r'^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$')
+        .firstMatch(line);
     if (match != null) {
       result[match.group(2)!] = match.group(1)!.toLowerCase();
     }
@@ -368,7 +382,9 @@ class AppUpdateService {
            (isUpdateTestBuild ? updateTestCurrentVersion : appVersion),
        platform =
            platform ??
-           (Platform.isAndroid ? UpdatePlatform.android : UpdatePlatform.windows),
+           (Platform.isAndroid
+               ? UpdatePlatform.android
+               : UpdatePlatform.windows),
        _cacheDirectory = cacheDirectory ?? _defaultCacheDirectory,
        _diagnostics = diagnostics ?? DiagnosticLogService.instance;
 
@@ -390,7 +406,8 @@ class AppUpdateService {
   bool _busy = false;
   WindowsUpdateOutcome? _pendingOutcome;
 
-  static bool get isSupportedPlatform => Platform.isAndroid || Platform.isWindows;
+  static bool get isSupportedPlatform =>
+      Platform.isAndroid || Platform.isWindows;
 
   /// True while a download or install is running; cache clearing waits.
   bool get isBusy => _busy;
@@ -542,9 +559,9 @@ class AppUpdateService {
         const Duration(seconds: 30),
       );
       _ensureSecureRedirects(response);
-      final body = await utf8.decodeStream(response).timeout(
-        const Duration(seconds: 30),
-      );
+      final body = await utf8
+          .decodeStream(response)
+          .timeout(const Duration(seconds: 30));
       if (response.statusCode == HttpStatus.notFound) {
         return const UpdateUpToDate(null);
       }
@@ -619,27 +636,35 @@ class AppUpdateService {
 
   Future<File> _download(
     AvailableUpdate update, {
+    UpdateAsset? selectedAsset,
     void Function(int received, int total)? onProgress,
     UpdateCancelToken? cancelToken,
   }) async {
-    if (p.basename(update.asset.name) != update.asset.name ||
-        update.asset.name.contains('..')) {
+    final asset = selectedAsset ?? update.asset;
+    if (p.basename(asset.name) != asset.name || asset.name.contains('..')) {
       throw const UpdateException('安装包文件名异常，已停止更新');
     }
+    if (!allowInsecureHttpForTesting && asset.downloadUrl.scheme != 'https') {
+      throw const UpdateException('安装包下载地址必须使用 HTTPS');
+    }
     final directory = await cacheDirectory();
-    final target = File(p.join(directory.path, update.asset.name));
+    final target = File(p.join(directory.path, asset.name));
     final partial = File('${target.path}.part');
     final client = await _createClient();
     StreamSubscription<List<int>>? subscription;
     IOSink? sink;
     try {
-      final checksumDigest = await _checksumFileDigest(client, update);
+      final checksumDigest = await _checksumFileDigest(
+        client,
+        update.checksumAsset,
+        asset.name,
+      );
       final expected = resolveExpectedSha256(
-        assetDigest: update.asset.sha256,
+        assetDigest: asset.sha256,
         checksumFileDigest: checksumDigest,
       );
       if (await target.exists() && await _sha256Of(target) == expected) {
-        onProgress?.call(update.asset.size, update.asset.size);
+        onProgress?.call(asset.size, asset.size);
         return target;
       }
       await _deleteQuietly(target);
@@ -649,9 +674,9 @@ class AppUpdateService {
       }
       await _diagnostics.log(
         'update_download_started version=${update.version} '
-        'bytes=${update.asset.size}',
+        'bytes=${asset.size}',
       );
-      final request = await client.getUrl(update.asset.downloadUrl);
+      final request = await client.getUrl(asset.downloadUrl);
       cancelToken?._onCancel(() {
         try {
           request.abort(const UpdateCancelledException());
@@ -664,9 +689,7 @@ class AppUpdateService {
       if (response.statusCode != HttpStatus.ok) {
         throw UpdateException('下载失败（服务器返回 ${response.statusCode}）');
       }
-      final total = update.asset.size > 0
-          ? update.asset.size
-          : response.contentLength;
+      final total = asset.size > 0 ? asset.size : response.contentLength;
       final digestCapture = _DigestCapture();
       final hasher = sha256.startChunkedConversion(digestCapture);
       sink = partial.openWrite();
@@ -724,7 +747,9 @@ class AppUpdateService {
         throw const UpdateException('安装包校验不通过（文件可能损坏或被改动），已删除');
       }
       await partial.rename(target.path);
-      await _diagnostics.log('update_download_verified version=${update.version}');
+      await _diagnostics.log(
+        'update_download_verified version=${update.version}',
+      );
       return target;
     } on UpdateException catch (error) {
       await _diagnostics.log('update_download_failed reason=${error.message}');
@@ -776,9 +801,9 @@ class AppUpdateService {
 
   Future<String?> _checksumFileDigest(
     HttpClient client,
-    AvailableUpdate update,
+    UpdateAsset? checksumAsset,
+    String assetName,
   ) async {
-    final checksumAsset = update.checksumAsset;
     if (checksumAsset == null) return null;
     try {
       final request = await client.getUrl(checksumAsset.downloadUrl);
@@ -790,10 +815,10 @@ class AppUpdateService {
         await response.drain<void>();
         return null;
       }
-      final text = await utf8.decodeStream(response).timeout(
-        const Duration(seconds: 30),
-      );
-      return parseSha256Sums(text)[update.asset.name];
+      final text = await utf8
+          .decodeStream(response)
+          .timeout(const Duration(seconds: 30));
+      return parseSha256Sums(text)[assetName];
     } on UpdateException {
       rethrow;
     } catch (_) {
@@ -874,9 +899,8 @@ class AppUpdateService {
         '/v',
         'ProxyServer',
       ]).timeout(const Duration(seconds: 5));
-      final match = RegExp(
-        r'ProxyServer\s+REG_SZ\s+(\S+)',
-      ).firstMatch('${server.stdout}');
+      final match = RegExp(r'ProxyServer\s+REG_SZ\s+(\S+)')
+          .firstMatch('${server.stdout}');
       return match == null ? null : parseWindowsProxyServer(match.group(1)!);
     } catch (_) {
       return null;
@@ -926,15 +950,65 @@ class AppUpdateService {
     }
     await _diagnostics.log('update_install_requested');
     try {
-      await _updateChannel.invokeMethod<void>('installApk', {
-        'path': apk.path,
-      });
+      await _updateChannel.invokeMethod<void>('installApk', {'path': apk.path});
     } on PlatformException catch (error) {
       throw UpdateException('无法启动安装：${error.message ?? error.code}');
     }
   }
 
   // ---------------------------------------------------------------- Windows
+
+  Future<WindowsUpdatePlan> downloadAndPrepareWindowsUpdate(
+    AvailableUpdate update, {
+    String? executablePath,
+    void Function(int received, int total)? onProgress,
+    void Function()? onPreparing,
+    void Function()? onFullFallback,
+    UpdateCancelToken? cancelToken,
+  }) async {
+    if (_busy) throw const UpdateException('已有更新正在进行');
+    _busy = true;
+    Future<WindowsUpdatePlan> prepare(UpdateAsset? delta) async {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const UpdateCancelledException();
+      }
+      final zip = await _download(
+        update,
+        selectedAsset: delta,
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+      onPreparing?.call();
+      final plan = await _prepareWindowsUpdate(
+        zip,
+        update,
+        executablePath: executablePath,
+        useDelta: delta != null,
+      );
+      if (cancelToken?.isCancelled ?? false) {
+        throw const UpdateCancelledException();
+      }
+      return plan;
+    }
+
+    try {
+      final delta = update.windowsDelta;
+      if (delta != null) {
+        try {
+          return await prepare(delta);
+        } on UpdateCancelledException {
+          rethrow;
+        } on Exception catch (error) {
+          await _diagnostics.log('update_windows_delta_fallback', error: error);
+          onFullFallback?.call();
+        }
+      }
+      return await prepare(null);
+    } catch (_) {
+      _busy = false;
+      rethrow;
+    }
+  }
 
   /// Prepares the new files while the app is still running, so most failures
   /// are reported here instead of after the app has closed.
@@ -943,13 +1017,31 @@ class AppUpdateService {
     AvailableUpdate update, {
     String? executablePath,
   }) async {
+    if (_busy) throw const UpdateException('已有更新正在进行');
+    _busy = true;
+    try {
+      return await _prepareWindowsUpdate(
+        zip,
+        update,
+        executablePath: executablePath,
+      );
+    } catch (_) {
+      _busy = false;
+      rethrow;
+    }
+  }
+
+  Future<WindowsUpdatePlan> _prepareWindowsUpdate(
+    File zip,
+    AvailableUpdate update, {
+    String? executablePath,
+    bool useDelta = false,
+  }) async {
     final executable = File(executablePath ?? Platform.resolvedExecutable);
     final installDirectory = executable.parent;
     if (p.basename(executable.path).toLowerCase() !=
         windowsLauncherName.toLowerCase()) {
-      throw const UpdateException(
-        '当前程序不是安装包里的“猛人快传.exe”，无法自动替换，请手动下载更新',
-      );
+      throw const UpdateException('当前程序不是安装包里的“猛人快传.exe”，无法自动替换，请手动下载更新');
     }
     final probe = File(
       p.join(installDirectory.path, '.mengren-update-probe-$pid'),
@@ -958,57 +1050,65 @@ class AppUpdateService {
       await probe.writeAsString('probe', flush: true);
       await probe.delete();
     } catch (_) {
-      throw const UpdateException(
-        '程序所在文件夹不允许写入（例如放在 Program Files 里），请手动下载更新',
-      );
+      throw const UpdateException('程序所在文件夹不允许写入（例如放在 Program Files 里），请手动下载更新');
     }
-    _busy = true;
-    try {
-      final directory = await cacheDirectory();
-      final script = File(p.join(directory.path, _scriptFileName));
-      await script.writeAsString(windowsUpdateScript, flush: true);
-      final staging = Directory(p.join(directory.path, 'staging-${update.version}'));
-      final extract = await Process.run('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        script.path,
-        '-Mode',
-        'extract',
-        '-Zip',
-        zip.path,
-        '-Staging',
-        staging.path,
-      ]).timeout(const Duration(minutes: 3));
-      if (extract.exitCode != 0) {
-        await _diagnostics.log(
-          'update_extract_failed code=${extract.exitCode} '
-          'stderr=${'${extract.stderr}'.trim()}',
-        );
-        throw const UpdateException('解压更新包失败，请手动下载更新');
+    final directory = await cacheDirectory();
+    final script = File(p.join(directory.path, _scriptFileName));
+    await script.writeAsString(windowsUpdateScript, flush: true);
+    final staging = Directory(
+      p.join(directory.path, 'staging-${update.version}'),
+    );
+    final extract = await Process.run('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      script.path,
+      '-Mode',
+      'extract',
+      '-Zip',
+      zip.path,
+      '-Staging',
+      staging.path,
+    ]).timeout(const Duration(minutes: 3));
+    if (extract.exitCode != 0) {
+      await _diagnostics.log(
+        'update_extract_failed code=${extract.exitCode} '
+        'stderr=${'${extract.stderr}'.trim()}',
+      );
+      throw const UpdateException('解压更新包失败，请手动下载更新');
+    }
+    for (final required in [windowsLauncherName, p.join('data', 'app.so')]) {
+      if (!await File(p.join(staging.path, required)).exists()) {
+        throw UpdateException('更新包内容不完整（缺少 $required），已停止更新');
       }
-      for (final required in [windowsLauncherName, p.join('data', 'app.so')]) {
-        if (!await File(p.join(staging.path, required)).exists()) {
-          throw UpdateException('更新包内容不完整（缺少 $required），已停止更新');
-        }
-      }
-      await _diagnostics.log('update_prepared version=${update.version}');
-      return WindowsUpdatePlan(
-        script: script,
+    }
+    File? reuseManifest;
+    if (useDelta) {
+      final reused = await verifyWindowsDelta(
         staging: staging,
-        installDirectory: installDirectory,
-        executableName: p.basename(executable.path),
-        backup: Directory(p.join(directory.path, 'backup')),
-        resultFile: File(p.join(directory.path, _resultFileName)),
-        startedFile: File(p.join(directory.path, _startedFileName)),
-        version: update.version,
+        installed: installDirectory,
+        fromVersion:
+            AppSemVersion.tryParse(currentVersion)?.toString() ??
+            currentVersion,
+        toVersion: update.version,
       );
-    } catch (_) {
-      _busy = false;
-      rethrow;
+      reuseManifest = File(p.join(directory.path, 'update_reused_files.json'));
+      await reuseManifest.writeAsString(jsonEncode(reused), flush: true);
     }
+    await _diagnostics.log('update_prepared version=${update.version}');
+    return WindowsUpdatePlan(
+      script: script,
+      staging: staging,
+      installDirectory: installDirectory,
+      executableName: p.basename(executable.path),
+      backup: Directory(p.join(directory.path, 'backup')),
+      resultFile: File(p.join(directory.path, _resultFileName)),
+      startedFile: File(p.join(directory.path, _startedFileName)),
+      version: update.version,
+      reuseManifest: reuseManifest,
+    );
   }
 
   /// Starts the apply script as an independent hidden process and waits until
@@ -1079,6 +1179,7 @@ class WindowsUpdatePlan {
     required this.resultFile,
     required this.startedFile,
     required this.version,
+    this.reuseManifest,
   });
 
   final File script;
@@ -1089,6 +1190,7 @@ class WindowsUpdatePlan {
   final File resultFile;
   final File startedFile;
   final String version;
+  final File? reuseManifest;
 
   List<String> applyArguments({
     required int processId,
@@ -1121,6 +1223,10 @@ class WindowsUpdatePlan {
     version,
     '-Retries',
     '$retries',
+    if (reuseManifest case final manifest?) ...[
+      '-ReuseManifest',
+      manifest.path,
+    ],
     if (!restart) '-NoRestart',
   ];
 }

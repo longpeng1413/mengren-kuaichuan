@@ -97,6 +97,32 @@ void main() {
       }
     });
 
+    test(
+      'chooses a smaller Windows update for the exact installed version',
+      () {
+        const deltaName =
+            'mengren-kuaichuan-windows-x64-v1.8.1-from-v1.8.0.mrcupdate';
+        final release = _release('v1.8.1');
+        (release['assets'] as List).add({
+          'name': deltaName,
+          'size': 5,
+          'browser_download_url': 'https://example.com/$deltaName',
+        });
+        AvailableUpdate pick(String version, UpdatePlatform platform) =>
+            (parseLatestRelease(
+              release,
+              currentVersion: version,
+              platform: platform,
+            ) as UpdateFound).update;
+
+        final windows = pick('1.8.0+27', UpdatePlatform.windows);
+        expect(windows.windowsDelta?.name, deltaName);
+        expect(windows.asset.name, 'mengren-transfer-windows-x64-v1.8.1.zip');
+        expect(pick('1.7.8', UpdatePlatform.windows).windowsDelta, isNull);
+        expect(pick('1.8.0', UpdatePlatform.android).windowsDelta, isNull);
+      },
+    );
+
     test('a newer release without this platform installer is reported', () {
       final release = {..._release('v1.8.1'), 'assets': <Object>[]};
       expect(
@@ -284,22 +310,27 @@ void main() {
       if (await root.exists()) await root.delete(recursive: true);
     });
 
+    Future<File> compress(Directory package, String name) async {
+      final zip = File(p.join(root.path, name));
+      // Same tool as scripts/package_windows.ps1 so path encoding matches.
+      String quoted(String value) => "'${value.replaceAll("'", "''")}'";
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        'Compress-Archive -Path (Join-Path ${quoted(package.path)} "*") '
+            '-DestinationPath ${quoted(zip.path)}',
+      ]);
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      return zip;
+    }
+
     Future<({AppUpdateService service, WindowsUpdatePlan plan, Directory target})>
     prepare() async {
       final package = Directory(p.join(root.path, 'package'));
       _write(package, '猛人快传.exe', 'new exe');
       _write(package, p.join('data', 'app.so'), 'new so');
       _write(package, p.join('data', 'new_plugin.dll'), 'new dll');
-      final zip = File(p.join(root.path, 'update.zip'));
-      // Same tool as scripts/package_windows.ps1 so path encoding matches.
-      String quoted(String value) => "'${value.replaceAll("'", "''")}'";
-      final compress = await Process.run('powershell.exe', [
-        '-NoProfile',
-        '-Command',
-        'Compress-Archive -Path (Join-Path ${quoted(package.path)} "*") '
-            '-DestinationPath ${quoted(zip.path)}',
-      ]);
-      expect(compress.exitCode, 0, reason: '${compress.stderr}');
+      final zip = await compress(package, 'update.zip');
 
       // Space, Chinese and an apostrophe all pass through the launch quoting.
       final target = Directory(p.join(root.path, "Tom's 安装 目录"));
@@ -334,6 +365,110 @@ void main() {
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(await stand.exitCode, 0);
+    }
+
+    for (final scenario in ['matches', 'differs', 'changes after validation']) {
+      test('slim update when the existing runtime $scenario', () async {
+        const exe = '猛人快传.exe';
+        const engine = 'flutter_windows.dll';
+        const icu = 'data/icudtl.dat';
+        final installed = Directory(p.join(root.path, 'installed'));
+        _write(installed, exe, 'old exe');
+        _write(installed, 'data/app.so', 'old app');
+        _write(installed, '用户文件.txt', 'keep');
+        _write(
+          installed,
+          engine,
+          scenario == 'differs' ? 'wrong engine' : 'engine',
+        );
+        _write(installed, icu, 'icu');
+        final package = Directory(p.join(root.path, 'package'));
+        _write(package, exe, 'new exe');
+        _write(package, 'data/app.so', 'new app');
+        _write(
+          package,
+          'windows-delta.json',
+          jsonEncode({
+            'format': 1,
+            'fromVersion': '1.8.0',
+            'toVersion': '1.8.1',
+            'reused': {
+              engine: sha256.convert(utf8.encode('engine')).toString(),
+              icu: sha256.convert(utf8.encode('icu')).toString(),
+            },
+          }),
+        );
+        final patch = await (await compress(
+          package,
+          'delta.zip',
+        )).readAsBytes();
+        await File(p.join(package.path, 'windows-delta.json')).delete();
+        _write(package, engine, 'engine');
+        _write(package, icu, 'icu');
+        final complete = await (await compress(
+          package,
+          'full.zip',
+        )).readAsBytes();
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final requests = <String>[];
+        server.listen((request) async {
+          final name = request.uri.pathSegments.single;
+          requests.add(name);
+          request.response.add(name == 'delta.mrcupdate' ? patch : complete);
+          await request.response.close();
+        });
+        UpdateAsset asset(String name, List<int> content) => UpdateAsset(
+          name: name,
+          size: content.length,
+          downloadUrl: Uri(
+            scheme: 'http',
+            host: '127.0.0.1',
+            port: server.port,
+            path: '/$name',
+          ),
+          sha256: sha256.convert(content).toString(),
+        );
+        final service = AppUpdateService(
+          platform: UpdatePlatform.windows,
+          currentVersion: '1.8.0',
+          cacheDirectory: () async => Directory(p.join(root.path, 'cache')),
+          allowInsecureHttpForTesting: true,
+        );
+        var fellBack = false;
+        final plan = await service.downloadAndPrepareWindowsUpdate(
+          AvailableUpdate(
+            version: '1.8.1',
+            title: 'update',
+            notes: '',
+            pageUrl: null,
+            asset: asset('full.zip', complete),
+            windowsDelta: asset('delta.mrcupdate', patch),
+          ),
+          executablePath: p.join(installed.path, exe),
+          onFullFallback: () => fellBack = true,
+        );
+        expect(fellBack, scenario == 'differs');
+        expect(requests, [
+          'delta.mrcupdate',
+          if (scenario == 'differs') 'full.zip',
+        ]);
+        expect(plan.reuseManifest == null, scenario == 'differs');
+        if (scenario == 'changes after validation') {
+          _write(installed, engine, 'changed after preparation');
+        }
+        await runApply(plan);
+        final applied = scenario != 'changes after validation';
+        final result = jsonDecode(plan.resultFile.readAsStringSync()) as Map;
+        expect(result['ok'], applied, reason: result['message'] as String?);
+        expect(_read(installed, exe), applied ? 'new exe' : 'old exe');
+        expect(_read(installed, '用户文件.txt'), 'keep');
+        if (scenario == 'matches') {
+          expect(File(p.join(plan.backup.path, engine)).existsSync(), isFalse);
+          expect(_read(installed, engine), 'engine');
+        }
+      }, skip: !Platform.isWindows);
     }
 
     test(

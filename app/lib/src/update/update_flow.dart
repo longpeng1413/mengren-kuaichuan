@@ -72,6 +72,10 @@ class UpdateAvailableDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final delta = update.windowsDelta;
+    final sizeLabel = delta == null
+        ? '安装包 ${formatUpdateBytes(update.asset.size)}'
+        : '精简包 ${formatUpdateBytes(delta.size)} · 完整包 ${formatUpdateBytes(update.asset.size)}';
     return AlertDialog(
       title: Text('发现新版本 v${update.version}'),
       content: SizedBox(
@@ -81,7 +85,7 @@ class UpdateAvailableDialog extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '当前 v$appVersion · 安装包 ${formatUpdateBytes(update.asset.size)}',
+              '当前 v$appVersion · $sizeLabel',
               style: theme.textTheme.bodySmall,
             ),
             const SizedBox(height: 12),
@@ -96,7 +100,7 @@ class UpdateAvailableDialog extends StatelessWidget {
             Text(
               Platform.isWindows
                   ? '更新时猛人快传会自动关闭，几秒后自动重新打开；正在进行的传输会中断。'
-                      '设置、聊天记录和已配对设备都会保留。'
+                        '设置、聊天记录和已配对设备都会保留。'
                   : '下载并校验后，系统会弹出安装确认；设置、聊天记录和已配对设备都会保留。',
               style: theme.textTheme.bodySmall,
             ),
@@ -106,8 +110,7 @@ class UpdateAvailableDialog extends StatelessWidget {
       actions: [
         if (allowSkip)
           TextButton(
-            onPressed: () =>
-                Navigator.of(context).pop(UpdatePromptChoice.skip),
+            onPressed: () => Navigator.of(context).pop(UpdatePromptChoice.skip),
             child: const Text('跳过此版本'),
           ),
         TextButton(
@@ -115,8 +118,7 @@ class UpdateAvailableDialog extends StatelessWidget {
           child: const Text('以后再说'),
         ),
         FilledButton(
-          onPressed: () =>
-              Navigator.of(context).pop(UpdatePromptChoice.update),
+          onPressed: () => Navigator.of(context).pop(UpdatePromptChoice.update),
           child: const Text('立即更新'),
         ),
       ],
@@ -124,7 +126,14 @@ class UpdateAvailableDialog extends StatelessWidget {
   }
 }
 
-enum _Stage { downloading, preparing, needsPermission, installing, restarting, failed }
+enum _Stage {
+  downloading,
+  preparing,
+  needsPermission,
+  installing,
+  restarting,
+  failed,
+}
 
 class UpdateProgressDialog extends StatefulWidget {
   const UpdateProgressDialog({
@@ -196,24 +205,35 @@ class _UpdateProgressDialogState extends State<UpdateProgressDialog>
 
   Future<void> _run() async {
     try {
-      final file = await widget.service.download(
-        widget.update,
-        cancelToken: _cancelToken,
-        onProgress: (received, total) {
-          if (!mounted) return;
-          _updateSpeed(received);
-          setState(() {
-            _received = received;
-            _total = total;
-          });
-        },
-      );
-      _downloaded = file;
-      if (!mounted) return;
       if (Platform.isAndroid) {
-        await _installAndroid();
+        _downloaded = await widget.service.download(
+          widget.update,
+          cancelToken: _cancelToken,
+          onProgress: _recordProgress,
+        );
+        if (mounted) await _installAndroid();
       } else {
-        await _applyWindows(file);
+        final plan = await widget.service.downloadAndPrepareWindowsUpdate(
+          widget.update,
+          cancelToken: _cancelToken,
+          onProgress: _recordProgress,
+          onPreparing: () {
+            if (mounted) setState(() => _stage = _Stage.preparing);
+          },
+          onFullFallback: () {
+            if (!mounted) return;
+            setState(() {
+              _stage = _Stage.downloading;
+              _message = '精简更新未能使用，正在下载完整安装包…';
+              _received = 0;
+              _total = 0;
+              _speedBaseBytes = 0;
+              _bytesPerSecond = 0;
+              _speedClock.reset();
+            });
+          },
+        );
+        if (mounted) await _applyWindows(plan);
       }
     } on UpdateCancelledException {
       if (mounted) Navigator.of(context).pop();
@@ -222,6 +242,15 @@ class _UpdateProgressDialogState extends State<UpdateProgressDialog>
     } catch (error) {
       _fail('更新失败：$error');
     }
+  }
+
+  void _recordProgress(int received, int total) {
+    if (!mounted) return;
+    _updateSpeed(received);
+    setState(() {
+      _received = received;
+      _total = total;
+    });
   }
 
   Future<void> _installAndroid() async {
@@ -258,27 +287,21 @@ class _UpdateProgressDialogState extends State<UpdateProgressDialog>
         setState(() => _message = '安装完成');
       case AndroidInstallStatusKind.cancelled:
         Navigator.of(context).pop();
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(content: Text(status.description)),
-        );
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(status.description)));
       case AndroidInstallStatusKind.failure:
         _fail(status.description);
     }
   }
 
-  Future<void> _applyWindows(File zip) async {
-    setState(() => _stage = _Stage.preparing);
-    final plan = await widget.service.prepareWindowsUpdate(zip, widget.update);
-    if (!mounted) return;
+  Future<void> _applyWindows(WindowsUpdatePlan plan) async {
     setState(() => _stage = _Stage.restarting);
     await widget.service.launchWindowsApply(plan);
     // Give the dialog a moment to show the restart notice, then exit so the
     // script can replace the files. exit() is a fallback if the window does
     // not close on its own.
     await Future<void>.delayed(const Duration(milliseconds: 800));
-    unawaited(
-      Future<void>.delayed(const Duration(seconds: 5), () => exit(0)),
-    );
+    unawaited(Future<void>.delayed(const Duration(seconds: 5), () => exit(0)));
     await DesktopTrayService.instance.exitApplication();
   }
 
@@ -307,6 +330,7 @@ class _UpdateProgressDialogState extends State<UpdateProgressDialog>
                 : '正在连接 GitHub 并核对校验信息…',
           ),
           const SizedBox(height: 6),
+          if (_message case final message?) Text(message),
           Text(
             '下载完成后会先核对 SHA-256 校验值，不一致会自动删除，不会安装。',
             style: Theme.of(context).textTheme.bodySmall,
@@ -314,9 +338,7 @@ class _UpdateProgressDialogState extends State<UpdateProgressDialog>
         ],
       ),
       _Stage.preparing => const _Busy(text: '校验通过，正在解压新版本…'),
-      _Stage.restarting => const _Busy(
-        text: '即将关闭猛人快传并替换为新版本，几秒后会自动重新打开。',
-      ),
+      _Stage.restarting => const _Busy(text: '即将关闭猛人快传并替换为新版本，几秒后会自动重新打开。'),
       _Stage.needsPermission => const Text(
         '安卓系统要求先允许猛人快传“安装未知应用”。\n'
         '点“去允许”，打开开关后返回这里，会自动继续安装。',
