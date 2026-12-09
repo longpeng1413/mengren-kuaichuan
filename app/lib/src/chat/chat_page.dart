@@ -16,6 +16,7 @@ import '../image_view/viewer_protocol.dart';
 import '../storage/received_file_service.dart';
 import '../transfer/transfer_client.dart' show TransferException;
 import '../transfer/transfer_models.dart';
+import 'chat_camera_page.dart';
 import 'chat_message.dart';
 import 'chat_dates.dart';
 import 'chat_quote.dart';
@@ -67,6 +68,7 @@ class ChatPage extends StatefulWidget {
     this.onTranscribed,
     this.voiceRecorder,
     this.speech,
+    this.captureMedia,
     this.initialFilePaths = const [],
     this.unreadCount = 0,
     super.key,
@@ -93,6 +95,8 @@ class ChatPage extends StatefulWidget {
 
   /// Pasting pictures/files from the clipboard; tests pass a fake.
   final ClipboardFileSource? clipboard;
+  final Future<String?> Function(BuildContext context, bool video)?
+  captureMedia;
 
   /// Saves the text of a voice message (转文字), or null to hide it.
   final Future<void> Function(ChatMessage message, String? text)? onTranscribed;
@@ -112,9 +116,6 @@ class ChatPage extends StatefulWidget {
 }
 
 class _ChatPageState extends State<ChatPage> {
-  static const _filesChannel = MethodChannel(
-    'com.personal.lantransfer.lan_transfer/files',
-  );
   final TextEditingController _textController = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
   final ScrollController _scrollController = ScrollController();
@@ -543,10 +544,12 @@ class _ChatPageState extends State<ChatPage> {
         ),
       );
       if (video == null || !mounted || widget.device.deviceId != peerId) return;
-      capturedPath = await _filesChannel.invokeMethod<String>(
-        'captureChatMedia',
-        {'video': video},
-      );
+      final capture = widget.captureMedia;
+      capturedPath = capture == null
+          ? await Navigator.of(context).push<String>(
+              MaterialPageRoute(builder: (_) => ChatCameraPage(video: video)),
+            )
+          : await capture(context, video);
     } catch (error) {
       _showNotice('拍摄失败：${_describe(error)}');
     } finally {

@@ -74,15 +74,6 @@
             android:authorities="${applicationId}.clipboardfiles"
             android:exported="false"
             android:grantUriPermissions="true" />
-        <provider
-            android:name=".ChatCameraFileProvider"
-            android:authorities="${applicationId}.chatcamera"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/chat_camera_paths" />
-        </provider>
         <service
             android:name=".BackgroundReceiveService"
             android:exported="false"

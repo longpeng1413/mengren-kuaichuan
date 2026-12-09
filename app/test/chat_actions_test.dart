@@ -303,6 +303,7 @@ void main() {
       WidgetTester tester,
       List<ChatMessage> items, {
       int unread = 0,
+      Future<String?> Function(BuildContext, bool)? captureMedia,
     }) async {
       messages.value = items;
       await tester.pumpWidget(
@@ -312,6 +313,7 @@ void main() {
             messages: messages,
             incomingProgress: incoming,
             unreadCount: unread,
+            captureMedia: captureMedia,
             onSendText: (text) async => sentTexts.add(text),
             onSendFiles: (paths, _, _) async =>
                 sentFiles.add(paths?.toList() ?? const []),
@@ -354,9 +356,6 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    const captureChannel = MethodChannel(
-      'com.personal.lantransfer.lan_transfer/files',
-    );
     final addButton = find.byWidgetPredicate(
       (widget) => widget is IconButton && widget.tooltip == '添加',
     );
@@ -366,15 +365,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('拍摄'));
       await tester.pumpAndSettle();
-    }
-
-    void mockCapture(Future<Object?> Function(MethodCall) handler) {
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(captureChannel, handler);
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(captureChannel, null),
-      );
     }
 
     for (final (choice, video, extension) in [
@@ -392,13 +382,11 @@ void main() {
         final capture = Completer<String>();
         final captured = p.join(directory.path, 'camera.$extension');
         var requests = 0;
-        mockCapture((call) {
-          expect(call.method, 'captureChatMedia');
-          expect(call.arguments, {'video': video});
+        await showChat(tester, const [], captureMedia: (_, takeVideo) {
+          expect(takeVideo, video);
           requests++;
           return capture.future;
         });
-        await showChat(tester, const []);
         await openCapture(tester);
         expect(find.text('拍摄后发送给 手机'), findsOneWidget);
         await tester.tap(find.text(choice));
@@ -420,14 +408,13 @@ void main() {
       tester,
     ) async {
       var requests = 0;
-      mockCapture((_) async {
+      await showChat(tester, const [], captureMedia: (_, _) async {
         if (++requests == 1) return null;
         throw PlatformException(
           code: 'camera_denied',
           message: '请在手机设置中允许猛人快传使用相机',
         );
       });
-      await showChat(tester, const []);
       for (var attempt = 0; attempt < 2; attempt++) {
         await openCapture(tester);
         await tester.tap(find.text('拍照'));
