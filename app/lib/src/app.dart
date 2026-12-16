@@ -38,6 +38,7 @@ import 'ui/app_theme.dart';
 import 'ui/device_home_view.dart';
 import 'update/app_update_service.dart';
 import 'update/update_flow.dart';
+import 'voice/speech_service.dart';
 import 'voice/voice_level.dart';
 import 'voice/voice_store.dart';
 
@@ -81,6 +82,7 @@ class _LanTransferAppState extends State<LanTransferApp> {
   }
 
   Future<void> _saveSettings(AppSettings settings) async {
+    SpeechModel.instance.applySettings(settings);
     await widget.saveSettings(settings);
     if (mounted) setState(() => _settings = settings);
   }

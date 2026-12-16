@@ -6,6 +6,13 @@
 
 - 暂无。
 
+## v1.12.8+48 — 2026-12-16（手机和电脑）
+
+- 离线语音识别升级接入与「猛人输入法」「猛人学习」同款的 **Qwen3-ASR 0.6B int8** 高精度模型（约 838 MB，支持原生热词），并与原有的 **SenseVoice Small int8**（轻量，约 229 MB）组成双档可选：Windows 端默认优先 Qwen3-ASR 0.6B，Android 端默认轻量版并可自由切换，两档已下载模型互不误删。
+- Windows 端模型查找支持跨软件只读复用：快传自身 `asr_model` 目录未下载时，优先只读复用本机猛人输入法（`%APPDATA%\Qingjian\voice-model\qwen3-asr-0.6b-int8-2026-03-25`）或猛人学习（`%LOCALAPPDATA%\猛人学习\本机识别模型\qwen3-asr-0.6b-int8-2026-03-25`）已下好的模型，免去重复下载；界面标明共用来源且绝不修改或误删外部目录。
+- 新增国内高速镜像（`cdn.gh-proxy.org`、`gh-proxy.org`、`hk.gh-proxy.org`、`edgeone.gh-proxy.org`）与慢速自动切换断点续传，配合 `.tar.bz2` SHA-256 校验与流式安全解压。
+- 新增「设置 → 常规 → 语音识别热词」：支持填写常用专有词热词，Windows 端存在猛人输入法用户词库（`%APPDATA%\Qingjian\`）时可只读提取高频专有词作为默认热词注入 Qwen3-ASR（`setOption('hotwords', ...)`），同时加入静音检测、低增益放大与反热词回声幻觉拦截。
+
 ## v1.12.7+47 — 2026-12-09（仅 Android）
 
 - Android 聊天拍摄改为应用内预览，拍照和录像均可在开始前切换前后摄像头，拍摄完成后可发送或重拍。

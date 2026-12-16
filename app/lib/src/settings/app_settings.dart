@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../voice/speech_hotwords.dart';
+
 enum AppThemeColor {
   ruby('宝石红', Color(0xFFB0283A)),
   green('墨绿', Color(0xFF176B5B)),
@@ -56,6 +58,9 @@ class AppSettings {
     this.autoAcceptMode = AutoAcceptMode.known,
     this.androidBackgroundReceive = false,
     this.silentStartup = true,
+    this.speechModel,
+    this.speechHotwords = '',
+    this.useQingjianHotwords = true,
   });
 
   final AppThemeColor themeColor;
@@ -75,6 +80,19 @@ class AppSettings {
   /// main window (the Run entry carries `--silent`).
   final bool silentStartup;
 
+  /// Selected speech recognition model; null uses the platform default
+  /// (Qwen3-ASR 0.6B on Windows, SenseVoice Small on Android).
+  final SpeechModelKind? speechModel;
+
+  /// Optional user-defined hotwords (comma/newline separated or `wrong => right`).
+  final String speechHotwords;
+
+  /// Windows: read-only import of high-frequency proper nouns from Qingjian IME.
+  final bool useQingjianHotwords;
+
+  SpeechModelKind get effectiveSpeechModel =>
+      speechModel ?? SpeechModelKind.defaultForPlatform();
+
   bool get usesCustomAndroidDirectory => androidTreeUri != null;
 
   AppSettings copyWith({
@@ -88,6 +106,9 @@ class AppSettings {
     AutoAcceptMode? autoAcceptMode,
     bool? androidBackgroundReceive,
     bool? silentStartup,
+    SpeechModelKind? speechModel,
+    String? speechHotwords,
+    bool? useQingjianHotwords,
     bool clearAndroidDirectory = false,
     bool clearWindowsDirectory = false,
   }) {
@@ -109,6 +130,9 @@ class AppSettings {
       androidBackgroundReceive:
           androidBackgroundReceive ?? this.androidBackgroundReceive,
       silentStartup: silentStartup ?? this.silentStartup,
+      speechModel: speechModel ?? this.speechModel,
+      speechHotwords: speechHotwords ?? this.speechHotwords,
+      useQingjianHotwords: useQingjianHotwords ?? this.useQingjianHotwords,
     );
   }
 }
@@ -124,6 +148,9 @@ class AppSettingsStore {
   static const _autoAcceptKey = 'settings_auto_accept_mode';
   static const _backgroundReceiveKey = 'settings_android_background_receive';
   static const _silentStartupKey = 'settings_silent_startup';
+  static const _speechModelKey = 'settings_speech_model';
+  static const _speechHotwordsKey = 'settings_speech_hotwords';
+  static const _qingjianHotwordsKey = 'settings_speech_qingjian_hotwords';
 
   Future<AppSettings> load() async {
     final preferences = await SharedPreferences.getInstance();
@@ -153,6 +180,11 @@ class AppSettingsStore {
       androidBackgroundReceive:
           preferences.getBool(_backgroundReceiveKey) ?? false,
       silentStartup: preferences.getBool(_silentStartupKey) ?? true,
+      speechModel: SpeechModelKind.tryFromId(
+        preferences.getString(_speechModelKey),
+      ),
+      speechHotwords: preferences.getString(_speechHotwordsKey) ?? '',
+      useQingjianHotwords: preferences.getBool(_qingjianHotwordsKey) ?? true,
     );
   }
 
@@ -182,5 +214,15 @@ class AppSettingsStore {
       settings.androidBackgroundReceive,
     );
     await preferences.setBool(_silentStartupKey, settings.silentStartup);
+    if (settings.speechModel == null) {
+      await preferences.remove(_speechModelKey);
+    } else {
+      await preferences.setString(_speechModelKey, settings.speechModel!.id);
+    }
+    await preferences.setString(_speechHotwordsKey, settings.speechHotwords);
+    await preferences.setBool(
+      _qingjianHotwordsKey,
+      settings.useQingjianHotwords,
+    );
   }
 }

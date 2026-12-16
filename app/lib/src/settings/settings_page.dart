@@ -11,6 +11,7 @@ import '../chat/chat_thumbnail.dart';
 import '../chat/clipboard_files.dart';
 import '../desktop/startup_launch.dart';
 import '../voice/speech_download_dialog.dart';
+import '../voice/speech_hotwords.dart';
 import '../voice/speech_service.dart';
 import '../voice/voice_store.dart';
 import '../diagnostics/diagnostic_log_service.dart';
@@ -32,6 +33,8 @@ class SettingsPage extends StatefulWidget {
     this.removedDevices = const [],
     this.restoreRemovedDevice,
     this.restoreAllRemovedDevices,
+    this.speechModel,
+    this.qingjianReader,
     super.key,
   });
 
@@ -43,6 +46,8 @@ class SettingsPage extends StatefulWidget {
   final List<RemovedDeviceEntry> removedDevices;
   final Future<void> Function(String deviceId)? restoreRemovedDevice;
   final Future<void> Function()? restoreAllRemovedDevices;
+  final SpeechModel? speechModel;
+  final QingjianLexiconReader? qingjianReader;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -60,8 +65,15 @@ class _SettingsPageState extends State<SettingsPage> {
   int _updateCacheBytes = 0;
   int _outgoingCacheBytes = 0;
   int _voiceBytes = 0;
-  int _speechModelBytes = 0;
-  bool _speechModelReady = false;
+  Map<SpeechModelKind, SpeechModelStatus> _speechStatuses = const {};
+  QingjianHotwordsSnapshot _qingjianHotwords = const QingjianHotwordsSnapshot(
+    available: false,
+    hotwords: [],
+  );
+
+  SpeechModel get _speechModel => widget.speechModel ?? SpeechModel.instance;
+  QingjianLexiconReader get _qingjianReader =>
+      widget.qingjianReader ?? const QingjianLexiconReader();
 
   @override
   void initState() {
@@ -74,19 +86,34 @@ class _SettingsPageState extends State<SettingsPage> {
     if (Platform.isAndroid || Platform.isWindows) {
       _refreshOutgoingCache();
       _refreshVoice();
+    } else if (widget.speechModel != null || widget.qingjianReader != null) {
+      _refreshVoice();
     }
   }
 
   Future<void> _refreshVoice() async {
+    if ((Platform.isAndroid || Platform.isWindows) &&
+        !Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(() async {
+        try {
+          final voice = await VoiceStore.instance.size();
+          if (mounted) setState(() => _voiceBytes = voice);
+        } catch (_) {}
+      }());
+    }
     try {
-      final voice = await VoiceStore.instance.size();
-      final model = await SpeechModel.instance.size();
-      final ready = await SpeechModel.instance.isInstalled();
+      final qwenStatus = await _speechModel.statusFor(SpeechModelKind.qwen3Asr);
+      final senseStatus = await _speechModel.statusFor(
+        SpeechModelKind.senseVoice,
+      );
+      final qingjianSnapshot = await _qingjianReader.load();
       if (!mounted) return;
       setState(() {
-        _voiceBytes = voice;
-        _speechModelBytes = model;
-        _speechModelReady = ready;
+        _speechStatuses = {
+          SpeechModelKind.qwen3Asr: qwenStatus,
+          SpeechModelKind.senseVoice: senseStatus,
+        };
+        _qingjianHotwords = qingjianSnapshot;
       });
     } catch (_) {}
   }
@@ -109,25 +136,156 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _manageSpeechModel() async {
-    if (_speechModelReady) {
+    final kind = _settings.effectiveSpeechModel;
+    final status = _speechStatuses[kind];
+    if (status == null || !status.isReady) {
+      await ensureSpeechModel(
+        context,
+        _BoundSpeechEngine(_speechModel, kind),
+        kind: kind,
+      );
+    } else if (status.isExternal) {
+      await _chooseSpeechModel();
+    } else {
       final confirmed = await _confirm(
-        '删除语音识别模型？',
-        '删除后“转文字”和语音输入需要重新下载模型（约 '
-            '${formatUpdateBytes(SpeechModel.totalBytes)}）。语音消息本身不受影响。',
+        '删除 ${kind.shortLabel} 模型？',
+        '仅会删除快传自己保存的模型副本（${formatUpdateBytes(status.ownBytes)}），'
+            '不会影响另一档已下载的模型或外部软件。\n'
+            '删除后若切回此模型需要重新下载（约 ${formatUpdateBytes(_speechModel.downloadBytesFor(kind))}）。',
         '删除',
       );
       if (confirmed != true) return;
       try {
-        await SpeechModel.instance.delete();
-        _showMessage('已删除语音识别模型');
+        await _speechModel.delete(kind);
+        _showMessage('已删除 ${kind.shortLabel} 模型');
       } catch (error) {
         _showError('删除失败：$error');
       }
-    } else {
-      await ensureSpeechModel(context, const PlatformSpeechEngine());
     }
     await _refreshVoice();
   }
+
+  Future<void> _chooseSpeechModel() async {
+    final current = _settings.effectiveSpeechModel;
+    final selected = await showDialog<SpeechModelKind>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('选择语音识别模型'),
+        children: [
+          RadioGroup<SpeechModelKind>(
+            groupValue: current,
+            onChanged: (value) => Navigator.pop(context, value),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final kind in SpeechModelKind.values)
+                  RadioListTile<SpeechModelKind>(
+                    key: Key('speech_model_${kind.id}'),
+                    value: kind,
+                    title: Text(kind.title),
+                    subtitle: Text(_modelOptionSubtitle(kind)),
+                  ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
+            child: Text(
+              '切换模型不会删除已下载的另一档模型，也不会修改猛人输入法或猛人学习的外部目录。'
+              '电脑端默认优先使用 Qwen3-ASR 0.6B，手机端默认使用轻量版并可按需切换。',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (selected == null || selected == current) return;
+    await _save(_settings.copyWith(speechModel: selected));
+    await _refreshVoice();
+  }
+
+  String _modelOptionSubtitle(SpeechModelKind kind) {
+    final status = _speechStatuses[kind];
+    final stateText = switch (status?.origin) {
+      SpeechModelOrigin.own => '本应用已下载（${formatUpdateBytes(status!.ownBytes)}）',
+      SpeechModelOrigin.qingjian => '已就绪 · 共用猛人输入法模型（免下载）',
+      SpeechModelOrigin.mengrenLearning => '已就绪 · 共用猛人学习模型（免下载）',
+      _ =>
+        '未下载（约 ${formatUpdateBytes(_speechModel.downloadBytesFor(kind))}）'
+            '${(status?.ownBytes ?? 0) > 0 ? ' · 已下 ${formatUpdateBytes(status!.ownBytes)}' : ''}',
+    };
+    return '${kind.description}\n状态：$stateText';
+  }
+
+  String _speechModelSubtitle() {
+    final kind = _settings.effectiveSpeechModel;
+    final status = _speechStatuses[kind];
+    if (status == null) {
+      return '${kind.shortLabel} · 正在检查模型状态…';
+    }
+    return switch (status.origin) {
+      SpeechModelOrigin.own =>
+        '${kind.shortLabel} · 已下载 ${formatUpdateBytes(status.ownBytes)}'
+            '（本机离线识别${kind.supportsHotwords ? '，支持热词' : ''}）',
+      SpeechModelOrigin.qingjian =>
+        '${kind.shortLabel} · 已就绪（共用猛人输入法模型，免重复下载）',
+      SpeechModelOrigin.mengrenLearning =>
+        '${kind.shortLabel} · 已就绪（共用猛人学习模型，免重复下载）',
+      SpeechModelOrigin.none =>
+        '${kind.shortLabel} · 未下载（约 ${formatUpdateBytes(_speechModel.downloadBytesFor(kind))}）'
+            '${status.ownBytes > 0 ? '，已下载一部分 ${formatUpdateBytes(status.ownBytes)}' : ''}'
+            ' · 点击可切换模型',
+    };
+  }
+
+  Future<void> _configureSpeechHotwords() async {
+    final result = await showDialog<({String hotwords, bool useQingjian})>(
+      context: context,
+      builder: (context) => _SpeechHotwordsDialog(
+        initialHotwords: _settings.speechHotwords,
+        initialUseQingjian: _settings.useQingjianHotwords,
+        qingjianHotwords: _qingjianHotwords,
+      ),
+    );
+    if (result == null) return;
+    await _save(
+      _settings.copyWith(
+        speechHotwords: result.hotwords,
+        useQingjianHotwords: result.useQingjian,
+      ),
+    );
+  }
+
+  String _speechHotwordsSubtitle() {
+    if (!_settings.effectiveSpeechModel.supportsHotwords) {
+      return '当前轻量模型不支持热词（切换到 Qwen3-ASR 0.6B 后生效）';
+    }
+    final userCount = prepareUserCount();
+    final qingjianCount =
+        _settings.useQingjianHotwords ? _qingjianHotwords.hotwords.length : 0;
+    final total = prepareHotwords(
+      userHotwords: _settings.speechHotwords,
+      extraHotwords: _settings.useQingjianHotwords
+          ? _qingjianHotwords.hotwords
+          : const [],
+    ).length;
+    if (total == 0) {
+      return '未设置 · 可选填常用人名、项目名或专业术语';
+    }
+    if (userCount > 0 && qingjianCount > 0) {
+      return '已生效 $total 个热词（自定义 $userCount 个 + 猛人输入法词库 $qingjianCount 个）';
+    }
+    if (qingjianCount > 0) {
+      return '已自动引入猛人输入法词库 $total 个高频专有词（只读）';
+    }
+    return '已配置 $total 个自定义专有词热词';
+  }
+
+  int prepareUserCount() =>
+      prepareHotwords(userHotwords: _settings.speechHotwords).length;
 
   Future<bool?> _confirm(String title, String body, String action) =>
       showDialog<bool>(
@@ -241,6 +399,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _save(AppSettings settings) async {
     setState(() => _settings = settings);
+    _speechModel.applySettings(settings);
     await widget.saveSettings(settings);
   }
 
@@ -796,20 +955,40 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: const Text('清空'),
                       ),
                     ),
-                  if (Platform.isAndroid || Platform.isWindows)
+                  if (Platform.isAndroid ||
+                      Platform.isWindows ||
+                      widget.speechModel != null ||
+                      widget.qingjianReader != null)
                     _SettingsTile(
                       key: const Key('speech_model'),
                       icon: Icons.record_voice_over_outlined,
                       title: '语音识别模型',
-                      subtitle: _speechModelReady
-                          ? '已下载 ${formatUpdateBytes(_speechModelBytes)} · 转文字和语音输入在本机离线完成'
-                          : '未下载 · 第一次转文字时下载（约 '
-                                '${formatUpdateBytes(SpeechModel.totalBytes)}）'
-                                '${_speechModelBytes > 0 ? '，已下载一部分 ${formatUpdateBytes(_speechModelBytes)}' : ''}',
+                      subtitle: _speechModelSubtitle(),
+                      onTap: _chooseSpeechModel,
                       trailing: TextButton(
                         onPressed: _manageSpeechModel,
-                        child: Text(_speechModelReady ? '删除' : '下载'),
+                        child: Text(
+                          switch (_speechStatuses[_settings.effectiveSpeechModel]
+                              ?.origin) {
+                            SpeechModelOrigin.own => '删除',
+                            SpeechModelOrigin.qingjian ||
+                            SpeechModelOrigin.mengrenLearning => '切换',
+                            _ => '下载',
+                          },
+                        ),
                       ),
+                    ),
+                  if (Platform.isAndroid ||
+                      Platform.isWindows ||
+                      widget.speechModel != null ||
+                      widget.qingjianReader != null)
+                    _SettingsTile(
+                      key: const Key('speech_hotwords'),
+                      icon: Icons.spellcheck_outlined,
+                      title: '语音识别热词',
+                      subtitle: _speechHotwordsSubtitle(),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _configureSpeechHotwords,
                     ),
                 ],
               ),
@@ -1043,8 +1222,10 @@ class _SettingsPageState extends State<SettingsPage> {
                         '按住输入框旁的麦克风说话，松开发送；手指上滑可以取消，最长 60 秒。'
                         '点一下麦克风是语音输入：说完再点一次，说的话会变成文字填进输入框，可以修改后再发。\n'
                         '长按语音消息选“转文字”，文字显示在语音下方。识别在本机离线完成，录音不会上传；'
-                        '第一次使用需要下载约 229 MB 的识别模型（从 GitHub 下载，国内网络可能需要代理），'
-                        '可在“设置 → 常规 → 语音识别模型”删除。旧版本猛人快传收到的语音是一个可播放的音频文件。',
+                        '支持「Qwen3-ASR 0.6B（高精度·支持热词，约 838 MB）」与「SenseVoice Small（轻量，约 229 MB）」双档切换。'
+                        '电脑端若已安装猛人输入法或猛人学习并下载过同款模型，会自动只读共用，无需重复下载，'
+                        '并可自动只读引入猛人输入法高频专有词作为热词。内置国内镜像测速与断点续传，'
+                        '可在“设置 → 常规 → 语音识别模型 / 语音识别热词”中管理。',
                   ),
                   _HelpTile(
                     icon: Icons.route_outlined,
@@ -1290,4 +1471,117 @@ String _formatDiagnosticBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
   return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+}
+
+class _BoundSpeechEngine implements SpeechEngine {
+  const _BoundSpeechEngine(this.model, this.kind);
+
+  final SpeechModel model;
+  final SpeechModelKind kind;
+
+  @override
+  Future<bool> isModelInstalled() => model.isInstalled(kind);
+
+  @override
+  Future<void> downloadModel({
+    void Function(int received, int total)? onProgress,
+    SpeechDownloadToken? token,
+  }) => model.download(kind: kind, onProgress: onProgress, token: token);
+
+  @override
+  Future<String> transcribe(String wavPath) =>
+      SpeechRecognizerService.instance.transcribe(wavPath);
+}
+
+class _SpeechHotwordsDialog extends StatefulWidget {
+  const _SpeechHotwordsDialog({
+    required this.initialHotwords,
+    required this.initialUseQingjian,
+    required this.qingjianHotwords,
+  });
+
+  final String initialHotwords;
+  final bool initialUseQingjian;
+  final QingjianHotwordsSnapshot qingjianHotwords;
+
+  @override
+  State<_SpeechHotwordsDialog> createState() => _SpeechHotwordsDialogState();
+}
+
+class _SpeechHotwordsDialogState extends State<_SpeechHotwordsDialog> {
+  late final TextEditingController _controller;
+  late bool _useQingjian;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialHotwords);
+    _useQingjian = widget.initialUseQingjian;
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('语音识别热词'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '仅对 Qwen3-ASR 0.6B 模型生效。填写常见人名、项目名、专有术语'
+              '（用换行或逗号分隔，也兼容“错词 => 正词”写法）：',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('speech_hotwords_field'),
+              controller: _controller,
+              maxLines: 5,
+              minLines: 3,
+              decoration: const InputDecoration(
+                labelText: '常用专有词（可选）',
+                hintText: '例如：\n猛人快传\nQwen3-ASR\n张三',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (Platform.isWindows || widget.qingjianHotwords.available) ...[
+              const SizedBox(height: 8),
+              SwitchListTile(
+                key: const Key('speech_qingjian_hotwords_switch'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('自动引入猛人输入法高频专有词'),
+                subtitle: Text(
+                  widget.qingjianHotwords.available
+                      ? '已只读识别猛人输入法词库（可提取 ${widget.qingjianHotwords.hotwords.length} 个高频词，绝不修改输入法文件）'
+                      : '未检测到本机猛人输入法数据目录',
+                ),
+                value: _useQingjian,
+                onChanged: (value) => setState(() => _useQingjian = value),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, (
+            hotwords: _controller.text.trim(),
+            useQingjian: _useQingjian,
+          )),
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
 }

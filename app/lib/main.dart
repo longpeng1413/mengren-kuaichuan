@@ -64,6 +64,7 @@ Future<void> main(List<String> arguments) async {
     final pairingCode = await PairingStore().loadOrCreateCode();
     final settingsStore = AppSettingsStore();
     final settings = await settingsStore.load();
+    SpeechModel.instance.applySettings(settings);
     final remoteSettingsStore = RemoteAccessSettingsStore();
     var remoteSettings = const RemoteAccessSettings();
     try {

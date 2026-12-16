@@ -1,24 +1,30 @@
 import 'package:flutter/material.dart';
 
+import 'speech_hotwords.dart';
 import 'speech_service.dart';
 
 String _mib(int bytes) => '${(bytes / 1024 / 1024).toStringAsFixed(0)} MB';
 
 /// Asks before the first download, then downloads with a progress dialog.
 /// Returns true once the model is ready.
-Future<bool> ensureSpeechModel(BuildContext context, SpeechEngine engine) async {
+Future<bool> ensureSpeechModel(
+  BuildContext context,
+  SpeechEngine engine, {
+  SpeechModelKind? kind,
+}) async {
   if (await engine.isModelInstalled()) return true;
   if (!context.mounted) return false;
+  final currentKind = kind ?? SpeechModel.instance.currentKind;
+  final expectedBytes = SpeechModel.instance.downloadBytesFor(currentKind);
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
       title: const Text('下载语音识别模型'),
       content: Text(
-        '语音转文字完全在本机离线完成，录音不会上传。'
-        '第一次使用需要下载识别模型（约 ${_mib(SpeechModel.totalBytes)}，只需下载一次，'
-        '可在设置里删除）。\n\n'
-        '模型从猛人快传的 GitHub 发布页下载，国内网络可能需要先打开代理；'
-        '中途取消后再次下载会从断点继续。',
+        '语音转文字完全在本机离线完成，录音不会上传。\n\n'
+        '当前选择：${currentKind.title}（约 ${_mib(expectedBytes)}，只需下载一次，'
+        '可在「设置 → 常规 → 语音识别模型」切换高精度或轻量版，也可随时删除）。\n\n'
+        '下载内置国内高速镜像测速切换，支持断点续传；若网络较慢可稍后重试或打开代理。',
       ),
       actions: [
         TextButton(
@@ -65,6 +71,7 @@ class _SpeechDownloadDialogState extends State<_SpeechDownloadDialog> {
   String? _error;
   DateTime? _startedAt;
   int _startedFrom = 0;
+  String? _stage;
 
   @override
   void initState() {
@@ -72,11 +79,28 @@ class _SpeechDownloadDialogState extends State<_SpeechDownloadDialog> {
     _start();
   }
 
+  @override
+  void dispose() {
+    _token.stage.removeListener(_onStageChanged);
+    _token.dispose();
+    super.dispose();
+  }
+
+  void _onStageChanged() {
+    if (!mounted) return;
+    setState(() => _stage = _token.stage.value);
+  }
+
   Future<void> _start() async {
+    _token.stage.removeListener(_onStageChanged);
+    _token.dispose();
+    final token = SpeechDownloadToken();
+    token.stage.addListener(_onStageChanged);
     setState(() {
       _error = null;
-      _token = SpeechDownloadToken();
+      _token = token;
       _startedAt = null;
+      _stage = null;
     });
     try {
       await widget.engine.downloadModel(
@@ -114,17 +138,19 @@ class _SpeechDownloadDialogState extends State<_SpeechDownloadDialog> {
   Widget build(BuildContext context) {
     final progress = _total <= 0 ? 0.0 : (_received / _total).clamp(0.0, 1.0);
     final error = _error;
+    final stage = _stage;
     return AlertDialog(
       title: Text(error == null ? '正在下载语音识别模型' : '下载没有完成'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          LinearProgressIndicator(value: progress),
+          LinearProgressIndicator(value: stage != null ? null : progress),
           const SizedBox(height: 8),
           Text(
-            '${_mib(_received)} / ${_mib(_total)}'
-            '${error == null ? '  ·  $_speed' : ''}',
+            stage ??
+                '${_mib(_received)} / ${_mib(_total)}'
+                    '${error == null ? '  ·  $_speed' : ''}',
             key: const Key('speech_download_progress'),
           ),
           if (error != null) ...[
@@ -139,7 +165,7 @@ class _SpeechDownloadDialogState extends State<_SpeechDownloadDialog> {
       actions: error == null
           ? [
               TextButton(
-                onPressed: _token.cancel,
+                onPressed: stage != null ? null : _token.cancel,
                 child: const Text('取消下载'),
               ),
             ]

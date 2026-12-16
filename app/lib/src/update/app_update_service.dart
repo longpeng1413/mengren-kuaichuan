@@ -864,6 +864,30 @@ class AppUpdateService {
   /// GitHub release pages (the speech recognition model).
   Future<HttpClient> createDownloadClient() => _createClient();
 
+  /// Returns the configured proxy (environment or system proxy) if any.
+  Future<String?> detectSystemProxy() async {
+    for (final key in const [
+      'HTTPS_PROXY',
+      'https_proxy',
+      'HTTP_PROXY',
+      'http_proxy',
+    ]) {
+      final val = Platform.environment[key]?.trim();
+      if (val != null && val.isNotEmpty) return val;
+    }
+    return _systemProxy();
+  }
+
+  /// Direct HTTPS client without system proxy, for domestic GitHub mirrors.
+  Future<HttpClient> createDirectDownloadClient() async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..idleTimeout = const Duration(seconds: 15)
+      ..userAgent = 'MengrenKuaichuan/$appVersion';
+    client.findProxy = (_) => 'DIRECT';
+    return client;
+  }
+
   /// Dart's HttpClient ignores the system proxy on both Windows and Android,
   /// but many users in mainland China can only reach github.com through a
   /// local proxy (browsers use it, so downloads there are fast).

@@ -9,6 +9,7 @@ import 'package:lan_transfer/src/pairing/pairing_endpoint.dart';
 import 'package:lan_transfer/src/remote/remote_access_settings.dart';
 import 'package:lan_transfer/src/settings/app_settings.dart';
 import 'package:lan_transfer/src/settings/settings_page.dart';
+import 'package:lan_transfer/src/voice/speech_hotwords.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -125,6 +126,9 @@ void main() {
       windowsSaveDirectory: r'D:\猛人快传',
       androidTreeUri: 'content://tree/downloads',
       androidSaveLabel: '我的接收文件',
+      speechModel: SpeechModelKind.qwen3Asr,
+      speechHotwords: '猛人快传,Qwen3-ASR',
+      useQingjianHotwords: false,
     );
 
     await store.save(expected);
@@ -136,6 +140,9 @@ void main() {
     expect(loaded.windowsSaveDirectory, r'D:\猛人快传');
     expect(loaded.androidTreeUri, 'content://tree/downloads');
     expect(loaded.androidSaveLabel, '我的接收文件');
+    expect(loaded.speechModel, SpeechModelKind.qwen3Asr);
+    expect(loaded.speechHotwords, '猛人快传,Qwen3-ASR');
+    expect(loaded.useQingjianHotwords, isFalse);
   });
 
   test('persists system file URI without treating it as cache', () async {
