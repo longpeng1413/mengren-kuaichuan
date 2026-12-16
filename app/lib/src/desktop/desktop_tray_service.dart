@@ -1,17 +1,33 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../app_version.dart';
+import '../image_view/desktop_viewer_host.dart';
 
 class DesktopTrayService with WindowListener, TrayListener {
-  DesktopTrayService._();
+  DesktopTrayService._() : _clock = DateTime.now, _skipNativeCalls = false;
+
+  @visibleForTesting
+  DesktopTrayService.forTesting({DateTime Function()? clock})
+    : _clock = clock ?? DateTime.now,
+      _skipNativeCalls = true;
 
   static final DesktopTrayService instance = DesktopTrayService._();
+  static const Duration activationThrottle = Duration(milliseconds: 1500);
+
+  final DateTime Function() _clock;
+  final bool _skipNativeCalls;
   bool _initialized = false;
+
+  /// Invoked (throttled to [activationThrottle]) whenever the main desktop
+  /// window is restored from the tray, focused, or raised by a shortcut launch.
+  VoidCallback? onWindowActivated;
+  DateTime? _lastActivatedAt;
 
   Future<void> initialize() async {
     if (!Platform.isWindows || _initialized) return;
@@ -36,14 +52,42 @@ class DesktopTrayService with WindowListener, TrayListener {
   }
 
   Future<void> showWindow() async {
+    if (_skipNativeCalls) {
+      _notifyWindowActivated();
+      return;
+    }
     if (!Platform.isWindows) return;
     await windowManager.restore();
     await windowManager.show();
     await windowManager.focus();
+    _notifyWindowActivated();
+  }
+
+  void _notifyWindowActivated() {
+    final callback = onWindowActivated;
+    if (callback == null) return;
+    final now = _clock();
+    final last = _lastActivatedAt;
+    if (last != null && now.difference(last) < activationThrottle) {
+      return;
+    }
+    _lastActivatedAt = now;
+    callback();
+  }
+
+  @override
+  void onWindowFocus() {
+    _notifyWindowActivated();
+  }
+
+  @override
+  void onWindowRestore() {
+    _notifyWindowActivated();
   }
 
   Future<void> exitApplication() async {
     if (!Platform.isWindows) return;
+    await DesktopImageViewerHost.instance.shutdown();
     windowManager.removeListener(this);
     trayManager.removeListener(this);
     await trayManager.destroy();

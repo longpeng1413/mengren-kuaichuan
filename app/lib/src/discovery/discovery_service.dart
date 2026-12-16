@@ -9,15 +9,22 @@ import 'discovery_message.dart';
 class DiscoveryService {
   DiscoveryService(
     this._identity, {
-    this._networkService = const LocalNetworkService(),
+    LocalNetworkService networkService = const LocalNetworkService(),
     this._onLog,
     Future<RawDatagramSocket> Function()? bindSocket,
-  }) : _socketBinder = bindSocket ?? _bindDiscoverySocket;
+    this.offlineAfter = defaultOfflineAfter,
+    this.cleanupInterval = const Duration(seconds: 1),
+    this.localTransferPort = transferPort,
+    this.verifyPeerBeforeOffline,
+    // ignore: prefer_initializing_formals
+  }) : _networkService = networkService,
+       _socketBinder = bindSocket ?? _bindDiscoverySocket,
+       _activeTransferPort = localTransferPort;
 
   static const discoveryPort = 53317;
   static const transferPort = 53318;
+  static const defaultOfflineAfter = Duration(seconds: 15);
   static const _announceEvery = Duration(seconds: 2);
-  static const _offlineAfter = Duration(seconds: 7);
   static const _directReplyCooldown = Duration(seconds: 1);
   static const _maxDatagramsPerRead = 32;
   static const _maxEmptyReads = 8;
@@ -26,6 +33,12 @@ class DiscoveryService {
   final LocalNetworkService _networkService;
   final void Function(String message)? _onLog;
   final Future<RawDatagramSocket> Function() _socketBinder;
+  final Duration offlineAfter;
+  final Duration cleanupInterval;
+  final int localTransferPort;
+  final Future<DiscoveredDevice?> Function(DiscoveredDevice device)?
+  verifyPeerBeforeOffline;
+  int _activeTransferPort;
   RawDatagramSocket? _socket;
   StreamSubscription<RawSocketEvent>? _socketSubscription;
   Timer? _announceTimer;
@@ -43,6 +56,7 @@ class DiscoveryService {
 
   final Map<String, DiscoveredDevice> _devices = {};
   final Map<String, DateTime> _lastDirectReplyAt = {};
+  final Set<String> _verifyingOfflineIds = {};
 
   /// Addresses of peers seen recently. Broadcast delivery on Wi-Fi is lossy
   /// (a peer can vanish from the list for minutes), so the periodic
@@ -88,7 +102,7 @@ class DiscoveryService {
       (_) => unawaited(announce()),
     );
     _cleanupTimer ??= Timer.periodic(
-      const Duration(seconds: 1),
+      cleanupInterval,
       (_) => _removeOfflineDevices(),
     );
   }
@@ -98,10 +112,45 @@ class DiscoveryService {
     if (_isActive) unawaited(announce());
   }
 
+  void updateTransferPort(int port) {
+    if (port < 1 || port > 65535 || _activeTransferPort == port) return;
+    _activeTransferPort = port;
+    if (_isActive) unawaited(announce());
+  }
+
   void updateKnownPeerAddresses(Iterable<String> addresses) {
     _knownPeerAddresses
       ..clear()
       ..addAll(addresses.where(isUsableLanIpv4));
+  }
+
+  /// Injects or refreshes a peer that was verified over TCP/HTTP so UDP
+  /// discovery and direct HTTP probing share one authoritative online list.
+  void reportVerifiedPeer(DiscoveredDevice device) {
+    if (_disposed || device.deviceId == _identity.deviceId) return;
+    if (device.transferPort < 1 || device.transferPort > 65535) return;
+    final now = DateTime.now();
+    _devices[device.deviceId] = DiscoveredDevice(
+      deviceId: device.deviceId,
+      displayName: device.displayName,
+      platform: device.platform,
+      address: device.address,
+      transferPort: device.transferPort,
+      lastSeen: now,
+      connectionMode: DeviceConnectionMode.direct,
+    );
+    if (isUsableLanIpv4(device.address.address)) {
+      _knownPeerAddresses.add(device.address.address);
+    }
+    _emitDevices();
+  }
+
+  void forgetPeer(String deviceId) {
+    _verifyingOfflineIds.remove(deviceId);
+    _lastDirectReplyAt.remove(deviceId);
+    if (_devices.remove(deviceId) != null) {
+      _emitDevices();
+    }
   }
 
   Future<void> _bindSocket() {
@@ -194,7 +243,12 @@ class DiscoveryService {
           localPlatform: _identity.platform,
           peerPlatform: message.platform,
         )) {
-          _replyDirectlyTo(message.deviceId, datagram.address, now);
+          _replyDirectlyTo(
+            message.deviceId,
+            datagram.address,
+            datagram.port,
+            now,
+          );
         }
         changed = true;
       }
@@ -224,9 +278,10 @@ class DiscoveryService {
   void _replyDirectlyTo(
     String deviceId,
     InternetAddress address,
+    int sourcePort,
     DateTime now,
   ) {
-    if (!isUsableLanIpv4(address.address) ||
+    if ((!isUsableLanIpv4(address.address) && !address.isLoopback) ||
         !shouldReplyToDiscoveryAnnouncement(
           lastReplyAt: _lastDirectReplyAt[deviceId],
           now: now,
@@ -238,12 +293,17 @@ class DiscoveryService {
     final socket = _socket;
     if (socket == null) return;
 
+    final targetPort =
+        address.isLoopback && sourcePort > 0 && sourcePort != discoveryPort
+        ? sourcePort
+        : discoveryPort;
+
     // Record the attempt before sending. If the route is temporarily broken,
     // this prevents a burst of incoming announcements from causing a reply
     // loop or repeatedly hitting the same socket error.
     _lastDirectReplyAt[deviceId] = now;
     try {
-      if (socket.send(_announcementBytes(), address, discoveryPort) <= 0) {
+      if (socket.send(_announcementBytes(), address, targetPort) <= 0) {
         _onLog?.call(
           'discovery_direct_reply_failed target=${address.address} '
           'reason=no_bytes_sent',
@@ -331,20 +391,66 @@ class DiscoveryService {
 
   void _removeOfflineDevices() {
     if (!_isActive) return;
-    final cutoff = DateTime.now().subtract(_offlineAfter);
-    final before = _devices.length;
-    _devices.removeWhere((_, device) => device.lastSeen.isBefore(cutoff));
-    _lastDirectReplyAt.removeWhere(
-      (deviceId, _) => !_devices.containsKey(deviceId),
-    );
-    if (_devices.length != before) _emitDevices();
+    final cutoff = DateTime.now().subtract(offlineAfter);
+    if (verifyPeerBeforeOffline == null) {
+      final before = _devices.length;
+      _devices.removeWhere((_, device) => device.lastSeen.isBefore(cutoff));
+      _lastDirectReplyAt.removeWhere(
+        (deviceId, _) => !_devices.containsKey(deviceId),
+      );
+      if (_devices.length != before) _emitDevices();
+      return;
+    }
+
+    final stale = _devices.values
+        .where(
+          (device) =>
+              device.lastSeen.isBefore(cutoff) &&
+              !_verifyingOfflineIds.contains(device.deviceId),
+        )
+        .toList(growable: false);
+    for (final device in stale) {
+      _verifyingOfflineIds.add(device.deviceId);
+      final socket = _socket;
+      if (socket != null && isUsableLanIpv4(device.address.address)) {
+        try {
+          socket.send(_announcementBytes(), device.address, discoveryPort);
+        } on SocketException {
+          // Best-effort unicast nudge before TCP /v1/ping verification.
+        }
+      }
+      unawaited(_verifyAndEvictIfOffline(device));
+    }
+  }
+
+  Future<void> _verifyAndEvictIfOffline(DiscoveredDevice stale) async {
+    DiscoveredDevice? verified;
+    try {
+      verified = await verifyPeerBeforeOffline?.call(stale);
+    } catch (_) {
+      verified = null;
+    } finally {
+      _verifyingOfflineIds.remove(stale.deviceId);
+    }
+    if (!_isActive) return;
+    final current = _devices[stale.deviceId];
+    if (current == null || current.lastSeen.isAfter(stale.lastSeen)) {
+      return;
+    }
+    if (verified != null && verified.deviceId == stale.deviceId) {
+      reportVerifiedPeer(verified);
+      return;
+    }
+    _devices.remove(stale.deviceId);
+    _lastDirectReplyAt.remove(stale.deviceId);
+    _emitDevices();
   }
 
   List<int> _announcementBytes() => DiscoveryMessage(
     deviceId: _identity.deviceId,
     displayName: _identity.displayName,
     platform: _identity.platform,
-    transferPort: transferPort,
+    transferPort: _activeTransferPort,
   ).encode();
 
   void _emitDevices() {
@@ -395,6 +501,7 @@ class DiscoveryService {
   }
 
   Future<void> dispose() async {
+    if (_disposed) return;
     _disposed = true;
     _announceTimer?.cancel();
     _cleanupTimer?.cancel();
@@ -419,10 +526,14 @@ bool shouldReplyToDiscoveryAnnouncement({
   return now.difference(lastReplyAt) >= cooldown;
 }
 
+const _supportedDiscoveryPlatforms = {'android', 'windows'};
+
 bool shouldSendDirectDiscoveryReply({
   required String localPlatform,
   required String peerPlatform,
-}) => localPlatform == 'android' && peerPlatform == 'windows';
+}) =>
+    _supportedDiscoveryPlatforms.contains(localPlatform) &&
+    _supportedDiscoveryPlatforms.contains(peerPlatform);
 
 List<InternetAddress> discoveryUnicastTargets({
   required Iterable<String> peerAddresses,

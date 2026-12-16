@@ -155,7 +155,7 @@ void main() {
         ),
       ),
     );
-    expect(find.text('离线 · 发的内容会在对方上线后自动送达'), findsOneWidget);
+    expect(find.text('随时可发 · 对方上线后自动送达'), findsOneWidget);
     expect(find.text('等待对方上线，上线后自动发送'), findsOneWidget);
     await tester.tap(find.text('取消'));
     expect(discarded, 'queued-1');
@@ -223,7 +223,7 @@ void main() {
         ),
       ),
     );
-    expect(find.text('离线 · 发的内容会在对方上线后自动送达'), findsOneWidget);
+    expect(find.text('随时可发 · 对方上线后自动送达'), findsOneWidget);
     expect(find.text('2 条待发送'), findsOneWidget);
     // Only the online device counts as "nearby".
     expect(find.text('1'), findsOneWidget);

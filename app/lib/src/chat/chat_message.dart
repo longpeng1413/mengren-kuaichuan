@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -215,7 +217,9 @@ class ChatMessage {
 class ChatHistoryStore {
   static const _storageKey = 'chat_history_v1';
   static const _maximumMessages = 1000;
-  Future<void> _pendingSave = Future<void>.value();
+  bool _writing = false;
+  List<ChatMessage>? _latestSnapshot;
+  List<Completer<void>> _waitingCompleters = <Completer<void>>[];
 
   Future<List<ChatMessage>> load() async {
     final preferences = await SharedPreferences.getInstance();
@@ -233,19 +237,64 @@ class ChatHistoryStore {
     }
   }
 
-  Future<void> save(Iterable<ChatMessage> messages) async {
-    final all = messages.toList()
+  List<ChatMessage> _trimForStorage(Iterable<ChatMessage> messages) {
+    final queued = <ChatMessage>[];
+    final nonQueued = <ChatMessage>[];
+    for (final message in messages) {
+      if (message.isQueued) {
+        queued.add(message);
+      } else {
+        nonQueued.add(message);
+      }
+    }
+    nonQueued.sort((left, right) => left.sentAt.compareTo(right.sentAt));
+    final nonQueuedBudget = math.max(0, _maximumMessages - queued.length);
+    final retainedNonQueued = nonQueued.length <= nonQueuedBudget
+        ? nonQueued
+        : nonQueued.sublist(nonQueued.length - nonQueuedBudget);
+    final retained = <ChatMessage>[...queued, ...retainedNonQueued]
       ..sort((left, right) => left.sentAt.compareTo(right.sentAt));
-    final retained = all.length <= _maximumMessages
-        ? all
-        : all.sublist(all.length - _maximumMessages);
-    final encoded = jsonEncode(
-      retained.map((message) => message.toJson()).toList(),
-    );
-    _pendingSave = _pendingSave.catchError((_) {}).then((_) async {
-      final preferences = await SharedPreferences.getInstance();
-      await preferences.setString(_storageKey, encoded);
-    });
-    await _pendingSave;
+    return retained;
+  }
+
+  Future<void> save(Iterable<ChatMessage> messages) {
+    _latestSnapshot = List<ChatMessage>.of(messages);
+    final completer = Completer<void>();
+    _waitingCompleters.add(completer);
+    if (!_writing) {
+      unawaited(_drainSaves());
+    }
+    return completer.future;
+  }
+
+  Future<void> _drainSaves() async {
+    _writing = true;
+    try {
+      while (_latestSnapshot != null) {
+        final snapshot = _latestSnapshot!;
+        final batchCompleters = _waitingCompleters;
+        _latestSnapshot = null;
+        _waitingCompleters = <Completer<void>>[];
+        try {
+          final retained = _trimForStorage(snapshot);
+          final encoded = jsonEncode(
+            retained.map((message) => message.toJson()).toList(),
+          );
+          final preferences = await SharedPreferences.getInstance();
+          await preferences.setString(_storageKey, encoded);
+          for (final completer in batchCompleters) {
+            if (!completer.isCompleted) completer.complete();
+          }
+        } catch (error, stackTrace) {
+          for (final completer in batchCompleters) {
+            if (!completer.isCompleted) {
+              completer.completeError(error, stackTrace);
+            }
+          }
+        }
+      }
+    } finally {
+      _writing = false;
+    }
   }
 }

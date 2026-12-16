@@ -70,6 +70,7 @@ class _ImageEditorPageState extends State<ImageEditorPage> {
   String _cropGrip = '';
 
   bool _busy = false;
+  bool _preparingMosaic = false;
 
   @override
   void initState() {
@@ -95,7 +96,10 @@ class _ImageEditorPageState extends State<ImageEditorPage> {
       final bytes = await widget.loadPicture();
       final codec = await ui.instantiateImageCodec(bytes);
       final frame = await codec.getNextFrame();
-      if (!mounted) return;
+      if (!mounted) {
+        frame.image.dispose();
+        return;
+      }
       setState(() => _picture = frame.image);
     } catch (error) {
       if (mounted) setState(() => _loadError = '图片无法打开：$error');
@@ -126,9 +130,18 @@ class _ImageEditorPageState extends State<ImageEditorPage> {
 
   Future<void> _prepareMosaic() async {
     final picture = _picture;
-    if (picture == null || _mosaic != null) return;
-    final pixelated = await pixelate(picture);
-    if (mounted) setState(() => _mosaic = pixelated);
+    if (picture == null || _mosaic != null || _preparingMosaic) return;
+    _preparingMosaic = true;
+    try {
+      final pixelated = await pixelate(picture);
+      if (!mounted || _mosaic != null) {
+        pixelated.dispose();
+        return;
+      }
+      setState(() => _mosaic = pixelated);
+    } finally {
+      _preparingMosaic = false;
+    }
   }
 
   void _mirror() {

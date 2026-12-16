@@ -6,13 +6,16 @@ import 'package:flutter/services.dart';
 
 import 'chat_message.dart';
 import 'chat_thumbnail.dart';
+import 'local_file_probe_cache.dart';
 
 typedef ImageViewerAction = Future<void> Function(ChatMessage message);
 
 /// Whether the picture of [message] can be shown in the viewer.
 bool canViewPicture(ChatMessage message) {
   final filePath = message.filePath;
-  if (filePath != null && File(filePath).existsSync()) return true;
+  if (filePath != null && LocalFileProbeCache.instance.checkExists(filePath)) {
+    return true;
+  }
   return Platform.isAndroid && message.contentUri != null;
 }
 
@@ -20,7 +23,8 @@ bool canViewPicture(ChatMessage message) {
 /// to a chosen folder) a large preview of the content URI.
 Future<Uint8List> loadPictureBytes(ChatMessage message) async {
   final filePath = message.filePath;
-  if (filePath != null && File(filePath).existsSync()) {
+  if (filePath != null &&
+      await LocalFileProbeCache.instance.verifyExists(filePath)) {
     return File(filePath).readAsBytes();
   }
   final uri = message.contentUri;
@@ -247,13 +251,32 @@ class _ZoomablePictureState extends State<_ZoomablePicture> {
   void initState() {
     super.initState();
     _transform.addListener(_transformChanged);
+    LocalFileProbeCache.instance.addListener(_onProbeCacheChanged);
     _resolve();
   }
 
   @override
   void dispose() {
+    LocalFileProbeCache.instance.removeListener(_onProbeCacheChanged);
     _transform.dispose();
     super.dispose();
+  }
+
+  void _onProbeCacheChanged() {
+    final filePath = widget.message.filePath;
+    if (!mounted || filePath == null) return;
+    final exists = LocalFileProbeCache.instance.checkExists(filePath);
+    if (!exists && _provider != null) {
+      setState(() {
+        _provider = null;
+        _resolveContentUri();
+      });
+    } else if (exists && _failed) {
+      setState(() {
+        _failed = false;
+        _resolve();
+      });
+    }
   }
 
   void _transformChanged() {
@@ -265,7 +288,8 @@ class _ZoomablePictureState extends State<_ZoomablePicture> {
 
   void _resolve() {
     final filePath = widget.message.filePath;
-    if (filePath != null && File(filePath).existsSync()) {
+    if (filePath != null &&
+        LocalFileProbeCache.instance.checkExists(filePath)) {
       // Bounded decode: a 50 MP photo would otherwise take ~200 MB.
       _provider = ResizeImage(
         FileImage(File(filePath)),
@@ -275,6 +299,10 @@ class _ZoomablePictureState extends State<_ZoomablePicture> {
       );
       return;
     }
+    _resolveContentUri();
+  }
+
+  void _resolveContentUri() {
     final uri = widget.message.contentUri;
     if (uri == null || !Platform.isAndroid) {
       _failed = true;

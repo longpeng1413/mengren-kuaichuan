@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../app_version.dart';
 import '../desktop/desktop_tray_service.dart';
+import '../image_view/desktop_viewer_host.dart';
 import 'app_update_service.dart';
 
 enum UpdatePromptChoice { update, later, skip }
@@ -296,6 +297,7 @@ class _UpdateProgressDialogState extends State<UpdateProgressDialog>
 
   Future<void> _applyWindows(WindowsUpdatePlan plan) async {
     setState(() => _stage = _Stage.restarting);
+    await DesktopImageViewerHost.instance.shutdown();
     await widget.service.launchWindowsApply(plan);
     // Give the dialog a moment to show the restart notice, then exit so the
     // script can replace the files. exit() is a fallback if the window does

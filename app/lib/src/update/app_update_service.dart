@@ -1139,7 +1139,7 @@ class AppUpdateService {
   /// it reports that it is running. The caller must exit the app right after;
   /// the script waits for this process to end before copying.
   ///
-  /// Windows PowerShell 5.1 started with ProcessStartMode.detached (no
+  /// Windows PowerShell 5.1 started in detached ProcessStartMode (no
   /// console) exits at once without running anything, so a short-lived
   /// PowerShell relays the launch through Start-Process instead.
   Future<void> launchWindowsApply(

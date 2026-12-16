@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:path/path.dart' as path;
 
 import '../discovery/discovered_device.dart';
+import '../network/local_network_service.dart';
 import 'transfer_models.dart';
 
 /// Shown when the connection is cut without an answer from the receiver.
@@ -31,14 +32,81 @@ class TransferClient {
 
   /// Retries only cover drops before any file data left, within this time of
   /// asking: later the receiver may be showing a confirmation dialog.
+  static const confirmedConnectionTimeout = Duration(seconds: 5);
+  static const rememberedConnectionTimeout = Duration(milliseconds: 1200);
   static const _quickDropWindow = Duration(seconds: 3);
   static const _maximumAttempts = 3;
+
+  Future<DiscoveredDevice?> pingDevice(
+    InternetAddress address,
+    int port, {
+    String? localDeviceId,
+    Duration timeout = const Duration(milliseconds: 800),
+  }) async {
+    if (port < 1 || port > 65535) return null;
+    final client = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = Duration.zero;
+    try {
+      final uri = Uri(
+        scheme: 'http',
+        host: address.address,
+        port: port,
+        path: '/v1/ping',
+      );
+      final request = await client.getUrl(uri).timeout(timeout);
+      final response = await request.close().timeout(timeout);
+      if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>();
+        return null;
+      }
+      final bytes = <int>[];
+      await for (final chunk in response.timeout(timeout)) {
+        bytes.addAll(chunk);
+        if (bytes.length > 4096) return null;
+      }
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, dynamic>) return null;
+      final deviceId = decoded['deviceId'];
+      final displayName = decoded['displayName'];
+      final platform = decoded['platform'];
+      final transferPort = decoded['transferPort'];
+      if (deviceId is! String ||
+          deviceId.length < 8 ||
+          deviceId.length > 128 ||
+          deviceId == localDeviceId ||
+          displayName is! String ||
+          displayName.trim().isEmpty ||
+          displayName.length > 80 ||
+          (platform != 'android' && platform != 'windows')) {
+        return null;
+      }
+      final resolvedPort =
+          transferPort is int && transferPort >= 1 && transferPort <= 65535
+          ? transferPort
+          : port;
+      return DiscoveredDevice(
+        deviceId: deviceId,
+        displayName: displayName.trim(),
+        platform: platform as String,
+        address: address,
+        transferPort: resolvedPort,
+        lastSeen: DateTime.now(),
+        connectionMode: DeviceConnectionMode.direct,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
 
   Future<String> sendText({
     required DiscoveredDevice receiver,
     required String senderId,
     required String senderName,
     required String text,
+    Duration connectionTimeout = confirmedConnectionTimeout,
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) throw const TransferException('消息不能为空');
@@ -46,7 +114,7 @@ class TransferClient {
       throw const TransferException('单条消息不能超过 16000 个字符');
     }
     final messageId = _randomClientId();
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final client = HttpClient()..connectionTimeout = connectionTimeout;
     try {
       final uri = Uri(
         scheme: 'http',
@@ -54,7 +122,12 @@ class TransferClient {
         port: receiver.transferPort,
         path: '/v1/messages',
       );
-      final request = await client.postUrl(uri);
+      final request = await client
+          .postUrl(uri)
+          .timeout(
+            connectionTimeout,
+            onTimeout: () => throw const SocketException('Connection timed out'),
+          );
       request.headers.contentType = ContentType.json;
       request.write(
         jsonEncode({
@@ -89,6 +162,7 @@ class TransferClient {
     required File file,
     TransferProgress? onProgress,
     TransferCancellationToken? cancellation,
+    Duration connectionTimeout = confirmedConnectionTimeout,
   }) async {
     for (var attempt = 1; ; attempt++) {
       final started = Stopwatch()..start();
@@ -100,6 +174,7 @@ class TransferClient {
           file: file,
           onProgress: onProgress,
           cancellation: cancellation,
+          connectionTimeout: connectionTimeout,
         );
       } on _ConnectionDropped catch (dropped) {
         if (cancellation?.isCancelled ?? false) {
@@ -133,10 +208,11 @@ class TransferClient {
     required File file,
     TransferProgress? onProgress,
     TransferCancellationToken? cancellation,
+    Duration connectionTimeout = confirmedConnectionTimeout,
   }) async {
     final transferId = _randomClientId();
     var stage = _SendStage.offer;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final client = HttpClient()..connectionTimeout = connectionTimeout;
     final removeCancellationListener = cancellation?.addListener(() {
       unawaited(_cancelRemoteTransfer(receiver, transferId));
       client.close(force: true);
@@ -151,7 +227,12 @@ class TransferClient {
         port: receiver.transferPort,
         path: '/v1/transfers',
       );
-      final createRequest = await client.postUrl(createUri);
+      final createRequest = await client
+          .postUrl(createUri)
+          .timeout(
+            connectionTimeout,
+            onTimeout: () => throw const SocketException('Connection timed out'),
+          );
       createRequest.headers.contentType = ContentType.json;
       createRequest.write(
         jsonEncode({
@@ -341,4 +422,95 @@ class TransferException implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// Generates candidate IPv4 hosts in the primary physical LAN `/24` subnet,
+/// ordering hosts closest to [preferredHintAddress] first so DHCP address
+/// changes are rediscovered in the first probe batch.
+List<InternetAddress> buildSubnetProbeTargets({
+  required Iterable<LocalNetworkAddress> interfaces,
+  Set<String> excludeAddresses = const {},
+  String? preferredHintAddress,
+}) {
+  final list = interfaces.toList(growable: false);
+  LocalNetworkAddress? primary;
+  for (final item in list) {
+    if (isValidIpv4(item.address) && !item.address.startsWith('169.254.')) {
+      primary = item;
+      break;
+    }
+  }
+  if (primary == null) return const [];
+
+  final localSet = list.map((item) => item.address).toSet();
+  final parts = primary.address.split('.');
+  final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+
+  int? hintOctet;
+  if (preferredHintAddress != null &&
+      isValidIpv4(preferredHintAddress) &&
+      preferredHintAddress.startsWith('$prefix.')) {
+    hintOctet = int.tryParse(preferredHintAddress.split('.')[3]);
+  }
+
+  final octets = <int>[];
+  for (var octet = 1; octet <= 254; octet++) {
+    final ip = '$prefix.$octet';
+    if (localSet.contains(ip) || excludeAddresses.contains(ip)) continue;
+    octets.add(octet);
+  }
+  if (hintOctet != null) {
+    final targetOctet = hintOctet;
+    octets.sort(
+      (left, right) =>
+          (left - targetOctet).abs().compareTo((right - targetOctet).abs()),
+    );
+  }
+  return [for (final octet in octets) InternetAddress('$prefix.$octet')];
+}
+
+Future<List<DiscoveredDevice>> scanSubnetForPeers({
+  required List<InternetAddress> targets,
+  required Iterable<int> ports,
+  required TransferClient client,
+  String? localDeviceId,
+  int maxConcurrency = 24,
+  Duration timeout = const Duration(milliseconds: 350),
+  bool Function()? shouldStop,
+  void Function(DiscoveredDevice device)? onFound,
+}) async {
+  final uniquePorts = ports
+      .where((port) => port >= 1 && port <= 65535)
+      .toSet()
+      .toList(growable: false);
+  if (targets.isEmpty || uniquePorts.isEmpty) return const [];
+
+  final queue = <({InternetAddress address, int port})>[
+    for (final address in targets)
+      for (final port in uniquePorts) (address: address, port: port),
+  ];
+  final workerCount = min(maxConcurrency.clamp(1, 24), queue.length);
+  var cursor = 0;
+  final found = <DiscoveredDevice>[];
+
+  Future<void> worker() async {
+    while (true) {
+      if (shouldStop?.call() ?? false) return;
+      if (cursor >= queue.length) return;
+      final task = queue[cursor++];
+      final device = await client.pingDevice(
+        task.address,
+        task.port,
+        localDeviceId: localDeviceId,
+        timeout: timeout,
+      );
+      if (device != null) {
+        found.add(device);
+        onFound?.call(device);
+      }
+    }
+  }
+
+  await Future.wait(List.generate(workerCount, (_) => worker()));
+  return found;
 }

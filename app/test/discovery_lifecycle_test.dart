@@ -75,7 +75,7 @@ void main() {
     );
   });
 
-  test('direct discovery reply is limited to Android answering Windows', () {
+  test('direct discovery reply is symmetric across supported platforms', () {
     expect(
       shouldSendDirectDiscoveryReply(
         localPlatform: 'android',
@@ -88,19 +88,26 @@ void main() {
         localPlatform: 'android',
         peerPlatform: 'android',
       ),
-      isFalse,
+      isTrue,
     );
     expect(
       shouldSendDirectDiscoveryReply(
         localPlatform: 'windows',
         peerPlatform: 'android',
       ),
-      isFalse,
+      isTrue,
     );
     expect(
       shouldSendDirectDiscoveryReply(
         localPlatform: 'windows',
         peerPlatform: 'windows',
+      ),
+      isTrue,
+    );
+    expect(
+      shouldSendDirectDiscoveryReply(
+        localPlatform: 'windows',
+        peerPlatform: 'unknown',
       ),
       isFalse,
     );

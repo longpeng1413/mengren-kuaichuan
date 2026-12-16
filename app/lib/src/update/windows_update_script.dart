@@ -74,6 +74,10 @@ function Get-Sha256([string]$Path) {
   }
 }
 
+function Get-NormalizedFullPath([string]$LiteralPath) {
+  return [IO.Path]::GetFullPath((Get-Item -LiteralPath $LiteralPath).FullName).TrimEnd('\')
+}
+
 # Tells the app the script is really running; only then does the app exit.
 if ($StartedFile) {
   try { [System.IO.File]::WriteAllText($StartedFile, "$PID") } catch {}
@@ -91,7 +95,7 @@ try {
   }
 
   if ($ReuseManifest) {
-    $targetRoot = (Resolve-Path -LiteralPath $Target).ProviderPath.TrimEnd('\') + '\'
+    $targetRoot = (Get-NormalizedFullPath $Target) + '\'
     $retained = Get-Content -Raw -LiteralPath $ReuseManifest -Encoding UTF8 | ConvertFrom-Json
     foreach ($entry in $retained.PSObject.Properties) {
       $path = [IO.Path]::GetFullPath((Join-Path $targetRoot $entry.Name))
@@ -108,7 +112,8 @@ try {
   }
   New-Item -ItemType Directory -Path $Backup -Force | Out-Null
 
-  $stagingRoot = (Resolve-Path -LiteralPath $Staging).ProviderPath.TrimEnd('\')
+  $stagingRoot = Get-NormalizedFullPath $Staging
+  $stagingPrefix = $stagingRoot + '\'
   $files = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -File)
   if ($files.Count -eq 0) { throw 'The extracted update is empty.' }
   $replaced = New-Object System.Collections.Generic.List[string]
@@ -116,7 +121,11 @@ try {
 
   try {
     foreach ($file in $files) {
-      $relative = $file.FullName.Substring($stagingRoot.Length + 1)
+      $fullFile = [IO.Path]::GetFullPath($file.FullName)
+      if (-not $fullFile.StartsWith($stagingPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unexpected staged path: $fullFile"
+      }
+      $relative = $fullFile.Substring($stagingPrefix.Length)
       $destination = Join-Path $Target $relative
       $destinationFolder = Split-Path -Parent $destination
       if (-not (Test-Path -LiteralPath $destinationFolder)) {

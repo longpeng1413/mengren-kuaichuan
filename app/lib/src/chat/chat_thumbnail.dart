@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'local_file_probe_cache.dart';
+
 /// Thumbnails for images Android saved through 系统下载: those messages only
 /// have a content URI, which Image.file cannot read. Kept in memory only
 /// (at most [_maximumEntries]), so nothing is written to disk.
@@ -106,7 +108,14 @@ class _ChatImageThumbnailState extends State<ChatImageThumbnail> {
   @override
   void initState() {
     super.initState();
+    LocalFileProbeCache.instance.addListener(_onProbeCacheChanged);
     _resolve();
+  }
+
+  @override
+  void dispose() {
+    LocalFileProbeCache.instance.removeListener(_onProbeCacheChanged);
+    super.dispose();
   }
 
   @override
@@ -120,9 +129,27 @@ class _ChatImageThumbnailState extends State<ChatImageThumbnail> {
     }
   }
 
+  void _onProbeCacheChanged() {
+    final filePath = widget.filePath;
+    if (!mounted || filePath == null) return;
+    final exists = LocalFileProbeCache.instance.checkExists(filePath);
+    if (!exists && _provider != null) {
+      setState(() {
+        _provider = null;
+        _resolveContentUri();
+      });
+    } else if (exists && _failed) {
+      setState(() {
+        _failed = false;
+        _resolve();
+      });
+    }
+  }
+
   void _resolve() {
     final filePath = widget.filePath;
-    if (filePath != null && File(filePath).existsSync()) {
+    if (filePath != null &&
+        LocalFileProbeCache.instance.checkExists(filePath)) {
       _provider = ResizeImage(
         FileImage(File(filePath)),
         width: ContentUriThumbnails.thumbnailPixels,
@@ -131,6 +158,10 @@ class _ChatImageThumbnailState extends State<ChatImageThumbnail> {
       );
       return;
     }
+    _resolveContentUri();
+  }
+
+  void _resolveContentUri() {
     final uri = widget.contentUri;
     if (uri == null || !Platform.isAndroid) {
       _failed = true;

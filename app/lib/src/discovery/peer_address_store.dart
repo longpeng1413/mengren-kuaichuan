@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../discovery/discovered_device.dart';
+import '../network/local_network_service.dart';
 
 /// The LAN address a peer was last reached at.
 ///
@@ -107,4 +108,54 @@ DiscoveredDevice? fallbackDeviceForSend({
     lastSeen: requested.lastSeen,
     connectionMode: DeviceConnectionMode.direct,
   );
+}
+
+bool isDirectTransferIpv4(String address) =>
+    isUsableLanIpv4(address) ||
+    (isValidIpv4(address) && address.startsWith('127.'));
+
+/// Returns up to [maxPeers] recent known peers (newest first), excluding
+/// removed devices and invalid addresses, with no 15-minute expiry cutoff.
+List<MapEntry<String, PeerAddress>> selectRecentKnownPeers(
+  Map<String, PeerAddress> peerAddresses, {
+  Set<String> removedDeviceIds = const {},
+  int maxPeers = 50,
+  bool allowLoopback = false,
+}) {
+  if (maxPeers <= 0 || peerAddresses.isEmpty) return const [];
+  final entries = peerAddresses.entries.where((entry) {
+    if (removedDeviceIds.contains(entry.key)) return false;
+    final peer = entry.value;
+    if (peer.port < 1 || peer.port > 65535) return false;
+    return allowLoopback
+        ? isDirectTransferIpv4(peer.address)
+        : isUsableLanIpv4(peer.address);
+  }).toList()
+    ..sort(
+      (left, right) => right.value.lastSeen.compareTo(left.value.lastSeen),
+    );
+  if (entries.length > maxPeers) {
+    return entries.sublist(0, maxPeers);
+  }
+  return entries;
+}
+
+List<String> selectKnownUnicastAddresses(
+  Map<String, PeerAddress> peerAddresses, {
+  Set<String> removedDeviceIds = const {},
+  int maxPeers = 50,
+}) {
+  final seen = <String>{};
+  final result = <String>[];
+  for (final entry in selectRecentKnownPeers(
+    peerAddresses,
+    removedDeviceIds: removedDeviceIds,
+    maxPeers: maxPeers,
+    allowLoopback: false,
+  )) {
+    if (seen.add(entry.value.address)) {
+      result.add(entry.value.address);
+    }
+  }
+  return result;
 }

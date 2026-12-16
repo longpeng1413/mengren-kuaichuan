@@ -25,6 +25,7 @@ class DeviceHomeView extends StatelessWidget {
     this.pendingSharedFileCount = 0,
     this.onDiscardSharedFiles,
     this.queuedCounts = const {},
+    this.reconnectingDeviceIds = const {},
     super.key,
   });
 
@@ -47,6 +48,9 @@ class DeviceHomeView extends StatelessWidget {
 
   /// Device ID → number of messages and files waiting for it to come online.
   final Map<String, int> queuedCounts;
+
+  /// Offline known peers currently being probed by a fast-reconnect pulse.
+  final Set<String> reconnectingDeviceIds;
 
   @override
   Widget build(BuildContext context) {
@@ -161,7 +165,9 @@ class DeviceHomeView extends StatelessWidget {
                       child: Row(
                         children: [
                           Text(
-                            '附近设备',
+                            devices.any((device) => device.isOffline)
+                                ? '常用与附近设备'
+                                : '附近设备',
                             style: theme.textTheme.titleSmall?.copyWith(
                               fontWeight: FontWeight.w600,
                             ),
@@ -194,6 +200,9 @@ class DeviceHomeView extends StatelessWidget {
                     itemBuilder: (context, index) => _DeviceTile(
                       device: devices[index],
                       queuedCount: queuedCounts[devices[index].deviceId] ?? 0,
+                      isReconnecting: reconnectingDeviceIds.contains(
+                        devices[index].deviceId,
+                      ),
                       onTap: () => onOpenDevice(devices[index]),
                     ),
                   ),
@@ -394,11 +403,13 @@ class _DeviceTile extends StatelessWidget {
     required this.device,
     required this.onTap,
     this.queuedCount = 0,
+    this.isReconnecting = false,
   });
 
   final DiscoveredDevice device;
   final VoidCallback onTap;
   final int queuedCount;
+  final bool isReconnecting;
 
   @override
   Widget build(BuildContext context) {
@@ -423,14 +434,18 @@ class _DeviceTile extends StatelessWidget {
                 width: 44,
                 height: 44,
                 decoration: BoxDecoration(
-                  color: colors.primaryContainer,
+                  color: device.isOffline
+                      ? colors.surfaceContainerHighest
+                      : colors.primaryContainer,
                   borderRadius: BorderRadius.circular(13),
                 ),
                 child: Icon(
                   device.isRemote
                       ? Icons.cloud_outlined
                       : _platformIcon(device.platform),
-                  color: colors.onPrimaryContainer,
+                  color: device.isOffline
+                      ? colors.onSurfaceVariant
+                      : colors.onPrimaryContainer,
                 ),
               ),
               const SizedBox(width: 14),
@@ -461,7 +476,9 @@ class _DeviceTile extends StatelessWidget {
                         Flexible(
                           child: Text(
                             device.isOffline
-                                ? '离线 · 发的内容会在对方上线后自动送达'
+                                ? (isReconnecting
+                                      ? '正在连接 · 现在即可直接发送'
+                                      : '随时可发 · 对方上线后自动送达')
                                 : '${device.isRemote ? '远程 ' : ''}'
                                       '${_platformName(device.platform)}'
                                       ' · ${device.routeLabel} · ${device.shortId}',
@@ -502,7 +519,7 @@ class _DeviceTile extends StatelessWidget {
         ),
       ),
     );
-    return device.isOffline ? Opacity(opacity: 0.6, child: tile) : tile;
+    return tile;
   }
 }
 

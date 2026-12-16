@@ -3,19 +3,40 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import '../diagnostics/diagnostic_log_service.dart';
 import 'viewer_protocol.dart';
 
 typedef ViewerSendHandler = Future<void> Function(String peerId, String path);
+typedef ViewerProcessStarter =
+    Future<Process> Function(String executable, List<String> arguments);
 
 /// Chat side of the separate picture window (Windows): starts it once and
 /// reuses it, so clicking pictures never opens a second window — the open
 /// one switches to the clicked picture and comes to the front.
 class DesktopImageViewerHost {
-  DesktopImageViewerHost._();
+  DesktopImageViewerHost._({
+    ViewerProcessStarter? startProcess,
+    void Function(int pid)? allowForeground,
+  }) : _startProcess = startProcess ?? Process.start,
+       _allowForegroundFn = allowForeground ?? _allowForeground;
+
+  @visibleForTesting
+  DesktopImageViewerHost.forTesting({
+    required ViewerProcessStarter startProcess,
+    void Function(int pid)? allowForeground,
+  }) : this._(
+         startProcess: startProcess,
+         allowForeground: allowForeground ?? _noopAllowForeground,
+       );
+
+  static void _noopAllowForeground(int _) {}
 
   static final DesktopImageViewerHost instance = DesktopImageViewerHost._();
 
+  final ViewerProcessStarter _startProcess;
+  final void Function(int pid) _allowForegroundFn;
   Process? _process;
   ViewerSendHandler? onSend;
 
@@ -26,12 +47,26 @@ class DesktopImageViewerHost {
   static bool get isAvailable =>
       Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST');
 
-  Future<void> show(ViewerShowCommand command) async {
+  Future<void> show(ViewerShowCommand command) =>
+      _show(command, allowRetry: true);
+
+  Future<void> _show(
+    ViewerShowCommand command, {
+    required bool allowRetry,
+  }) async {
     var process = _process;
     if (process == null) {
-      process = await Process.start(Platform.resolvedExecutable, [
-        imageViewerArgument,
-      ]);
+      try {
+        process = await _startProcess(Platform.resolvedExecutable, [
+          imageViewerArgument,
+        ]);
+      } catch (error) {
+        await DiagnosticLogService.instance.log(
+          'image_viewer_start_failed',
+          error: error,
+        );
+        return;
+      }
       _process = process;
       unawaited(
         DiagnosticLogService.instance.log(
@@ -49,19 +84,45 @@ class DesktopImageViewerHost {
         }),
       );
     }
-    _allowForeground(process.pid);
+    _allowForegroundFn(process.pid);
     try {
       process.stdin.writeln(command.encode());
       await process.stdin.flush();
     } catch (error) {
-      // The window was closed a moment ago; start a new one.
+      // The window was closed a moment ago; retry at most once so a broken
+      // child process can never recurse indefinitely.
       if (identical(_process, process)) _process = null;
       await DiagnosticLogService.instance.log(
-        'image_viewer_pipe_failed',
+        'image_viewer_pipe_failed retry=$allowRetry',
         error: error,
       );
-      if (_process == null) await show(command);
+      if (allowRetry && _process == null) {
+        await _show(command, allowRetry: false);
+      }
     }
+  }
+
+  /// Closes the viewer child process cleanly before app exit or update apply,
+  /// ensuring executable and DLL handles are released.
+  Future<void> shutdown({
+    Duration grace = const Duration(milliseconds: 800),
+  }) async {
+    final process = _process;
+    if (process == null) return;
+    _process = null;
+    try {
+      await process.stdin.close();
+    } catch (_) {}
+    try {
+      await process.exitCode.timeout(grace);
+      return;
+    } catch (_) {}
+    try {
+      process.kill();
+    } catch (_) {}
+    try {
+      await process.exitCode.timeout(const Duration(milliseconds: 200));
+    } catch (_) {}
   }
 
   void _onLine(String line) {

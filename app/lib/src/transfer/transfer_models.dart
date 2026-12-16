@@ -147,3 +147,15 @@ class TransferResult {
   final String fileName;
   final String savedFileName;
 }
+
+class PeerActivityNotice {
+  const PeerActivityNotice({
+    required this.senderId,
+    required this.senderName,
+    required this.remoteAddress,
+  });
+
+  final String senderId;
+  final String senderName;
+  final InternetAddress remoteAddress;
+}

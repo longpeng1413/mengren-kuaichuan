@@ -5,14 +5,23 @@ import 'dart:io';
 import 'package:path/path.dart' as path;
 
 import '../chat/chat_message.dart';
+import '../device/device_identity.dart';
 import '../pairing/pairing_relay.dart';
 import 'transfer_models.dart';
 
 class TransferServer {
-  TransferServer({this.port = 53318, this.pairingRelay});
+  TransferServer({
+    this.port = 53318,
+    this.pairingRelay,
+    DeviceIdentity? identity,
+    this.bindAddress,
+    // ignore: prefer_initializing_formals
+  }) : _identity = identity;
 
   final int port;
   final PairingRelay? pairingRelay;
+  final InternetAddress? bindAddress;
+  DeviceIdentity? _identity;
   HttpServer? _server;
   StreamSubscription<HttpRequest>? _serverSubscription;
   final Map<String, _PendingTransfer> _pendingTransfers = {};
@@ -27,18 +36,25 @@ class TransferServer {
       StreamController<IncomingTextMessage>.broadcast();
   final StreamController<TransferProgressUpdate> _progressController =
       StreamController<TransferProgressUpdate>.broadcast();
+  final StreamController<PeerActivityNotice> _peerActivityController =
+      StreamController<PeerActivityNotice>.broadcast();
 
   Stream<IncomingTransferRequest> get incoming => _incomingController.stream;
   Stream<CompletedTransfer> get completed => _completedController.stream;
   Stream<IncomingTextMessage> get messages => _messagesController.stream;
   Stream<TransferProgressUpdate> get incomingProgress =>
       _progressController.stream;
+  Stream<PeerActivityNotice> get peerActivity => _peerActivityController.stream;
   int? get actualPort => _server?.port;
+
+  void updateIdentity(DeviceIdentity identity) {
+    _identity = identity;
+  }
 
   Future<void> start() async {
     if (_server != null) return;
     final server = await HttpServer.bind(
-      InternetAddress.anyIPv4,
+      bindAddress ?? InternetAddress.anyIPv4,
       port,
       shared: true,
     );
@@ -54,6 +70,10 @@ class TransferServer {
     try {
       if (pairingRelay != null &&
           await pairingRelay!.handleHttpRequest(request)) {
+        return;
+      }
+      if (request.method == 'GET' && request.uri.path == '/v1/ping') {
+        await _handlePing(request);
         return;
       }
       if (request.method == 'POST' && request.uri.path == '/v1/transfers') {
@@ -128,6 +148,11 @@ class TransferServer {
       return;
     }
 
+    _emitPeerActivity(
+      request: request,
+      senderId: senderId,
+      senderName: senderName.trim(),
+    );
     final transferId = suppliedTransferId;
     final decisionCompleter = Completer<TransferDecision>();
     final incoming = IncomingTransferRequest(
@@ -356,6 +381,11 @@ class TransferServer {
       });
       return;
     }
+    _emitPeerActivity(
+      request: request,
+      senderId: senderId,
+      senderName: senderName.trim(),
+    );
     _messagesController.add(
       IncomingTextMessage(
         messageId: messageId,
@@ -368,6 +398,43 @@ class TransferServer {
     await _jsonResponse(request.response, HttpStatus.created, {
       'messageId': messageId,
     });
+  }
+
+  Future<void> _handlePing(HttpRequest request) async {
+    final identity = _identity;
+    if (identity == null) {
+      await _jsonResponse(request.response, HttpStatus.notFound, {
+        'error': 'not_found',
+      });
+      return;
+    }
+    await _jsonResponse(request.response, HttpStatus.ok, {
+      'deviceId': identity.deviceId,
+      'displayName': identity.displayName,
+      'platform': identity.platform,
+      'transferPort': actualPort ?? port,
+    });
+  }
+
+  void _emitPeerActivity({
+    required HttpRequest request,
+    required String senderId,
+    required String senderName,
+  }) {
+    if (_peerActivityController.isClosed) return;
+    final remoteAddress = request.connectionInfo?.remoteAddress;
+    if (remoteAddress == null ||
+        remoteAddress.type != InternetAddressType.IPv4 ||
+        remoteAddress == InternetAddress.anyIPv4) {
+      return;
+    }
+    _peerActivityController.add(
+      PeerActivityNotice(
+        senderId: senderId,
+        senderName: senderName,
+        remoteAddress: remoteAddress,
+      ),
+    );
   }
 
   Future<Map<String, dynamic>?> _readSmallJson(HttpRequest request) async {
@@ -412,6 +479,7 @@ class TransferServer {
     await _completedController.close();
     await _messagesController.close();
     await _progressController.close();
+    await _peerActivityController.close();
   }
 }
 

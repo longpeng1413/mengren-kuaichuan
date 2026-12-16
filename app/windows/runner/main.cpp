@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr wchar_t kWindowTitle[] = L"\u731B\u4EBA\u5FEB\u4F20 v1.12.8";
+constexpr wchar_t kWindowTitle[] = L"\u731B\u4EBA\u5FEB\u4F20 v1.13.0";
 constexpr wchar_t kWindowTitlePrefix[] = L"\u731B\u4EBA\u5FEB\u4F20 v";
 // Picture window (--image-viewer): "<app name> <picture viewer>". It must
 // not start with kWindowTitlePrefix, or the single-instance check would
@@ -25,8 +25,15 @@ constexpr unsigned int kViewerHeight = 720;
 
 constexpr wchar_t kSingleInstanceMutex[] =
     L"Local\\MengrenLanTransfer.SingleInstance";
+constexpr wchar_t kFlutterWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
 BOOL CALLBACK FindMengrenWindow(HWND window, LPARAM result) {
+  wchar_t class_name[64] = {};
+  if (::GetClassNameW(window, class_name,
+                      static_cast<int>(std::size(class_name))) <= 0 ||
+      ::wcscmp(class_name, kFlutterWindowClassName) != 0) {
+    return TRUE;
+  }
   wchar_t title[256] = {};
   if (::GetWindowTextW(window, title, static_cast<int>(std::size(title))) <= 0) {
     return TRUE;
@@ -105,20 +112,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // shortcut again must restore that process instead of starting another
   // receiver which would compete for TCP port 53318. Looking for older titles
   // also makes an accidental launch during an upgrade harmless.
-  if (!image_viewer) {
-    if (HWND existing = FindExistingMengrenWindow(); existing != nullptr) {
-      RestoreExistingWindow(existing);
-      return EXIT_SUCCESS;
-    }
-  }
-
   HANDLE single_instance =
       image_viewer ? nullptr
                    : ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
-  if (single_instance != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-    RestoreExistingWindow(FindExistingMengrenWindow());
-    ::CloseHandle(single_instance);
-    return EXIT_SUCCESS;
+  if (!image_viewer) {
+    if (single_instance != nullptr &&
+        ::GetLastError() == ERROR_ALREADY_EXISTS) {
+      RestoreExistingWindow(FindExistingMengrenWindow());
+      ::CloseHandle(single_instance);
+      return EXIT_SUCCESS;
+    }
+    // Upgrade fallback: an older running instance might not hold the same
+    // mutex name. Match only a real Flutter runner window with our title prefix.
+    if (HWND existing = FindExistingMengrenWindow(); existing != nullptr) {
+      RestoreExistingWindow(existing);
+      if (single_instance != nullptr) {
+        ::CloseHandle(single_instance);
+      }
+      return EXIT_SUCCESS;
+    }
   }
 
   // Attach to console when present (e.g., 'flutter run') or create a

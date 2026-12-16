@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lan_transfer/src/update/app_update_service.dart';
+import 'package:lan_transfer/src/update/windows_update_script.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -548,6 +549,106 @@ void main() {
       expect(quoteWindowsArgument(r'a\"b'), r'"a\\\"b"');
       expect(quoteWindowsArgument("O'Brien"), "\"O'Brien\"");
     });
+
+    test(
+      'normalizes 8.3 short paths and nested directories without truncating relative paths',
+      () async {
+        expect(
+          windowsUpdateScript.codeUnits.every((unit) => unit < 128),
+          isTrue,
+          reason: 'PowerShell 5.1 script must remain strictly ASCII',
+        );
+
+        final package = Directory(p.join(root.path, 'package_short'));
+        _write(package, '猛人快传.exe', 'new exe short');
+        _write(package, p.join('data', 'app.so'), 'new so short');
+        _write(
+          package,
+          p.join('data', 'nested', 'deep', 'asset.bin'),
+          'deep payload',
+        );
+        final zip = await compress(package, 'update_short.zip');
+
+        final target = Directory(
+          p.join(root.path, 'Long Directory Name For 83 Short Path'),
+        );
+        _write(target, '猛人快传.exe', 'old exe');
+        _write(target, p.join('data', 'app.so'), 'old so');
+        _write(target, '用户笔记.txt', 'keep me');
+
+        final cache = Directory(
+          p.join(root.path, 'Long Cache Directory For 83 Short Path'),
+        );
+        final service = AppUpdateService(
+          currentVersion: '1.8.0',
+          platform: UpdatePlatform.windows,
+          cacheDirectory: () async => cache,
+        );
+        final plan = await service.prepareWindowsUpdate(
+          zip,
+          _availableUpdate('1.8.1'),
+          executablePath: p.join(target.path, '猛人快传.exe'),
+        );
+
+        Future<String> toShortPathIfSupported(String fullPath) async {
+          final quoted = "'${fullPath.replaceAll("'", "''")}'";
+          final res = await Process.run('powershell.exe', [
+            '-NoProfile',
+            '-Command',
+            '(New-Object -ComObject Scripting.FileSystemObject)'
+                '.GetFolder($quoted).ShortPath',
+          ]);
+          final shortPath = (res.stdout as String).trim();
+          if (res.exitCode == 0 && shortPath.isNotEmpty) {
+            return shortPath;
+          }
+          return '$fullPath\\';
+        }
+
+        final stagingArg = await toShortPathIfSupported(plan.staging.path);
+        final targetArg = await toShortPathIfSupported(plan.installDirectory.path);
+        final args = <String>[
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          plan.script.path,
+          '-Mode',
+          'apply',
+          '-Staging',
+          stagingArg,
+          '-Target',
+          targetArg,
+          '-ExeName',
+          plan.executableName,
+          '-Backup',
+          plan.backup.path,
+          '-ResultFile',
+          plan.resultFile.path,
+          '-StartedFile',
+          plan.startedFile.path,
+          '-Version',
+          plan.version,
+          '-ProcessId',
+          '0',
+          '-Retries',
+          '2',
+          '-NoRestart',
+        ];
+        final apply = await Process.run('powershell.exe', args);
+        expect(apply.exitCode, 0, reason: '${apply.stderr}');
+        final outcome = jsonDecode(plan.resultFile.readAsStringSync()) as Map;
+        expect(outcome['ok'], isTrue, reason: '${outcome['message']}');
+        expect(_read(target, '猛人快传.exe'), 'new exe short');
+        expect(_read(target, p.join('data', 'app.so')), 'new so short');
+        expect(
+          _read(target, p.join('data', 'nested', 'deep', 'asset.bin')),
+          'deep payload',
+        );
+        expect(_read(target, '用户笔记.txt'), 'keep me');
+      },
+      skip: Platform.isWindows ? false : 'Windows only',
+    );
 
     test(
       'refuses unexpected launchers and incomplete packages',

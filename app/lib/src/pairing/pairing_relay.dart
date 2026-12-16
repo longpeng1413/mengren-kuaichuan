@@ -101,6 +101,7 @@ class PairingRelay {
   Future<DiscoveredDevice> connect(
     PairingEndpoint endpoint, {
     bool requestRestore = false,
+    Duration connectTimeout = const Duration(seconds: 8),
   }) async {
     if (_disposed) throw const TransferException('配对服务已经停止');
     if (_connecting) throw const TransferException('正在连接，请稍候');
@@ -115,10 +116,13 @@ class PairingRelay {
 
     _connecting = true;
     try {
+      final lookupTimeout = connectTimeout < const Duration(seconds: 5)
+          ? connectTimeout
+          : const Duration(seconds: 5);
       final addresses = await InternetAddress.lookup(
         endpoint.host,
         type: InternetAddressType.IPv4,
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(lookupTimeout);
       if (addresses.isEmpty) throw const TransferException('无法解析配对地址');
 
       final uri = Uri(
@@ -131,7 +135,7 @@ class PairingRelay {
       final socket = await WebSocket.connect(
         uri.toString(),
         compression: CompressionOptions.compressionOff,
-      ).timeout(const Duration(seconds: 8));
+      ).timeout(connectTimeout);
       final session = _createSession(
         socket: socket,
         remoteAddress: addresses.first,
@@ -814,20 +818,26 @@ class _RelaySession {
   void _handleClosed() {
     if (_isClosed) return;
     _isClosed = true;
-    final exception = const TransferException('配对连接已经断开');
+    const unreachableException = TransferException(
+      '配对连接已经断开',
+      unreachable: true,
+    );
+    const midTransferException = TransferException('配对连接已经断开');
     if (!_remoteIdentityCompleter.isCompleted) {
-      _remoteIdentityCompleter.completeError(exception);
+      _remoteIdentityCompleter.completeError(unreachableException);
     }
     for (final state in _outgoing.values) {
       if (!state.decision.isCompleted) {
-        state.decision.completeError(exception);
+        state.decision.completeError(unreachableException);
       } else if (!state.completed.isCompleted) {
-        state.completed.completeError(exception);
+        state.completed.completeError(midTransferException);
       }
     }
     _outgoing.clear();
     for (final acknowledged in _outgoingMessages.values) {
-      if (!acknowledged.isCompleted) acknowledged.completeError(exception);
+      if (!acknowledged.isCompleted) {
+        acknowledged.completeError(unreachableException);
+      }
     }
     _outgoingMessages.clear();
     for (final request in _incomingOffers.values) {
